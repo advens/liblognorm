@@ -1061,6 +1061,12 @@ a custom separator. Whitespace between a key and the assignator is only
 ignored when ``assignator`` is set. The content of quoted values is kept
 as is.
 
+unescape
+~~~~~~~~
+Boolean, default: ``false``. If ``true``, ``\\`` and escaped quotes
+(``\"`` or ``\'``, matching the value's quotes) are unescaped in quoted
+values. Other sequences and unquoted values are kept as is.
+
 Examples
 ........
 
@@ -1087,6 +1093,18 @@ Data::
 Result::
 
     { "field": { "name1": "value1", "name2": "value 2" } }
+
+Rule with unescaping of quoted values::
+
+    rule=:%{"name":"field", "type":"name-value-list", "unescape":true}%
+
+Data::
+
+    msg="say \"hi\"" path='C:\\temp'
+
+Result::
+
+    { "field": { "msg": "say \"hi\"", "path": "C:\\temp" } }
 
 cisco-interface-spec
 ####################
