@@ -3110,18 +3110,22 @@ isValidNameChar(const char c)
  * - name="value"
  * - name='value'
  * Note "name=" is valid and means a field with empty value.
- * TODO: so far, quote characters are not permitted WITHIN quoted values.
+ * With unescape set, the backslash before the quote character or before
+ * another backslash is dropped from the extracted value.
  */
 static int
 parseNameValue(npb_t *const npb,
 	size_t *const __restrict__ offs,
 	struct json_object *const __restrict__ valroot,
 	const char sep, const char ass, const bool ignore_ws,
-	const struct ln_rw_tab *tab)
+	const bool unescape, const struct ln_rw_tab *tab)
 {
 	int r = LN_WRONGPARSER;
 	size_t i = *offs;
 	char *name = NULL;
+	char *val = NULL;
+	const char *vstr;
+	size_t vlen;
 
 	if(ignore_ws) {
 		while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
@@ -3234,24 +3238,39 @@ parseNameValue(npb_t *const npb,
 	if(valroot == NULL)
 		goto done;
 
+	vstr = npb->str + iVal;
+	vlen = lenVal;
+	if(unescape && quoting && memchr(vstr, '\\', lenVal) != NULL) {
+		size_t lenUnesc = 0;
+		CHKN(val = malloc(lenVal));
+		for(size_t j = iVal ; j < iVal + lenVal ; j++) {
+			if(npb->str[j] == '\\' && j + 1 < iVal + lenVal
+			   && (npb->str[j+1] == '\\' || npb->str[j+1] == quoting))
+				j++;
+			val[lenUnesc++] = npb->str[j];
+		}
+		vstr = val;
+		vlen = lenUnesc;
+	}
+
 	if(tab != NULL) {
 		const struct ln_rw_ent *ent = ln_rw_lookup(tab, npb->str + iName, lenName);
 		json_object *json;
 
 		if(ent == NULL)
 			goto done;
-		if(ent->lower && lenVal > 0) {
+		if(ent->lower && vlen > 0) {
 			size_t k;
 
-			CHKN(name = malloc(lenVal));
-			memcpy(name, npb->str + iVal, lenVal);
-			for(k = 0; k < lenVal; ++k) {
+			CHKN(name = malloc(vlen));
+			memcpy(name, vstr, vlen);
+			for(k = 0; k < vlen; ++k) {
 				if(name[k] >= 'A' && name[k] <= 'Z')
 					name[k] = (char)(name[k] + 32);
 			}
-			CHKN(json = json_object_new_string_len(name, lenVal));
+			CHKN(json = json_object_new_string_len(name, vlen));
 		} else {
-			CHKN(json = json_object_new_string_len(npb->str + iVal, lenVal));
+			CHKN(json = json_object_new_string_len(vstr, vlen));
 		}
 		json_object_object_add(valroot, ent->dst, json);
 		goto done;
@@ -3262,11 +3281,12 @@ parseNameValue(npb_t *const npb,
 	name[lenName] = '\0';
 	{
 		json_object *json;
-		CHKN(json = json_object_new_string_len(npb->str+iVal, lenVal));
+		CHKN(json = json_object_new_string_len(vstr, vlen));
 		json_object_object_add(valroot, name, json);
 	}
 done:
 	free(name);
+	free(val);
 	return r;
 }
 
@@ -3333,6 +3353,7 @@ struct data_NameValue {
 	char sep;       /* separator (between key/value couples) */
 	char ass;	/* assignator (between key and value) */
 	bool ignore_whitespaces; /* trim surrounding whitespace for key/value */
+	bool unescape;	/* unescape \\ and \<quote> in quoted values */
 };
 
 /**
@@ -3353,15 +3374,17 @@ PARSER_Parse(NameValue)
 	const char sep = (data != NULL) ? data->sep : 0;
 	const char ass = (data != NULL) ? data->ass : 0;
 	const bool ignore_ws = (data != NULL) ? data->ignore_whitespaces : false;
+	const bool unescape = (data != NULL) ? data->unescape : false;
 
 	LN_DBGPRINTF(npb->ctx,
 		"in parse_NameValue, separator is '%c'(0x%02x) assignator is '%c'(0x%02x) "
-		"ignore_whitespaces is '%s'(%d)",
-		sep, sep, ass, ass, ignore_ws ? "true" : "false", ignore_ws);
+		"ignore_whitespaces is '%s'(%d) unescape is '%s'(%d)",
+		sep, sep, ass, ass, ignore_ws ? "true" : "false", ignore_ws,
+		unescape ? "true" : "false", unescape);
 
 	/* stage one */
 	while(i < npb->strLen) {
-		if (parseNameValue(npb, &i, NULL, sep, ass, ignore_ws, NULL) == 0 ) {
+		if (parseNameValue(npb, &i, NULL, sep, ass, ignore_ws, unescape, NULL) == 0 ) {
 			if(ignore_ws && sep != 0) {
 				while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
 					++i;
@@ -3390,7 +3413,7 @@ PARSER_Parse(NameValue)
 	const struct ln_rw_tab *tab = ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
 
 	while(i < npb->strLen) {
-		if (parseNameValue(npb, &i, *value, sep, ass, ignore_ws, tab) == 0 ) {
+		if (parseNameValue(npb, &i, *value, sep, ass, ignore_ws, unescape, tab) == 0 ) {
 			if(ignore_ws && sep != 0) {
 				while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
 					++i;
@@ -3466,6 +3489,18 @@ PARSER_Construct(NameValue)
 		} else {
 			ln_errprintf(ctx, 0,
 				"name-value-list's 'ignore_whitespaces' field should be boolean");
+			r = LN_BADCONFIG;
+			goto done;
+		}
+	}
+
+	if(json_object_object_get_ex(json, "unescape", &obj) != 0) {
+		LN_DBGPRINTF(ctx, "found 'unescape' in fields");
+		if(json_object_is_type(obj, json_type_boolean) == 1) {
+			data->unescape = json_object_get_boolean(obj);
+		} else {
+			ln_errprintf(ctx, 0,
+				"name-value-list's 'unescape' field should be boolean");
 			r = LN_BADCONFIG;
 			goto done;
 		}
