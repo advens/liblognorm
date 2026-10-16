@@ -3,6 +3,7 @@ check_PROGRAMS = json_eq err_callback_cookie unparsed_data_binary literal_embedd
 	rewrite_test rewrite_fuzz
 TESTS_TURBO_SHELLS = \
 	turbo_smoke.sh \
+	field_name_value_escaped_sep_turbo.sh \
 	field_name_value_whitespace_turbo.sh \
 	field_json_turbo.sh \
 	field_json_turbo_depth.sh \
