@@ -1,4 +1,5 @@
 check_PROGRAMS = json_eq err_callback_cookie unparsed_data_binary literal_embedded_nul \
+	field_name_after_exitctx \
 	rewrite_test rewrite_fuzz
 TESTS_TURBO_SHELLS = \
 	turbo_smoke.sh \
@@ -31,6 +32,11 @@ literal_embedded_nul_SOURCES = literal_embedded_nul.c
 literal_embedded_nul_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
 literal_embedded_nul_LDADD = $(top_builddir)/src/.libs/liblognorm.a $(JSON_C_LIBS) $(LIBESTR_LIBS) $(LIBXML2_LIBS)
 literal_embedded_nul_LDFLAGS = -no-install
+
+field_name_after_exitctx_SOURCES = field_name_after_exitctx.c
+field_name_after_exitctx_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+field_name_after_exitctx_LDADD = $(top_builddir)/src/.libs/liblognorm.a $(JSON_C_LIBS) $(LIBESTR_LIBS) $(LIBXML2_LIBS)
+field_name_after_exitctx_LDFLAGS = -no-install
 
 #user_test_SOURCES = user_test.c
 #user_test_CPPFLAGS = $(LIBLOGNORM_CFLAGS) $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS)
@@ -192,6 +198,7 @@ TESTS = \
         err_callback_cookie.sh \
         unparsed_data_binary.sh \
         literal_embedded_nul \
+        field_name_after_exitctx \
         rewrite_test rewrite_fuzz
 
 rewrite_test_SOURCES = rewrite_test.c
@@ -224,6 +231,7 @@ EXTRA_DIST = exec.sh \
 	unparsed_data_binary.sh \
 	$(json_eq_self_sources) \
 	literal_embedded_nul.c \
+	field_name_after_exitctx.c \
 	rewrite_test.c \
 	rewrite_fuzz.c \
 	$(user_test_SOURCES)

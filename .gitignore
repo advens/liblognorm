@@ -34,6 +34,7 @@ src/lognorm-features.h
 tests/options.sh
 tests/json_eq
 tests/err_callback_cookie
+tests/field_name_after_exitctx
 tests/turbo_test_arena
 tests/turbo_test_result
 tests/turbo_test_simd

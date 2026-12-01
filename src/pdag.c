@@ -1447,7 +1447,7 @@ fixJSON(struct ln_pdag *dag,
 			LN_DBGPRINTF(dag->ctx, "field name is '.', but json type is %s",
 				json_type_to_name(json_object_get_type(*value)));
 			json_object_object_add_ex(json, prs->name, *value,
-				JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+				JSON_C_OBJECT_ADD_KEY_IS_NEW);
 		}
 	} else {
 		int isDotDot = 0;
@@ -1486,7 +1486,7 @@ fixJSON(struct ln_pdag *dag,
 				json_object_get(valDotDot);
 				json_object_put(*value);
 				json_object_object_add_ex(json, prs->name, valDotDot,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+					JSON_C_OBJECT_ADD_KEY_IS_NEW);
 			} else {
 				if(failOnDuplicate && json_object_object_get_ex(json, prs->name, NULL)) {
 					LN_DBGPRINTF(dag->ctx, "field name '%s' already exists with failOnDuplicate set",
@@ -1496,7 +1496,7 @@ fixJSON(struct ln_pdag *dag,
 					goto done;
 				}
 				json_object_object_add_ex(json, prs->name, *value,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+					JSON_C_OBJECT_ADD_KEY_IS_NEW);
 			}
 		}
 		r = 0;
