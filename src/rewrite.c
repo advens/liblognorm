@@ -5,6 +5,10 @@
  * The table for a rule is built once, when the rulebase is loaded. At match
  * time a key is one hash probe: a hit stores the ECS name, a miss stores
  * nothing. Rules that do not carry rewrite= never consult a table.
+ *
+ * Copyright 2026 by Advens and Jeremie Jourdin.
+ *
+ * This file is part of liblognorm, released under ASL 2.0.
  */
 #include "config.h"
 #include <ctype.h>

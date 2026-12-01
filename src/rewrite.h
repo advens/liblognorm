@@ -5,6 +5,10 @@
  * A rewrite= line is not an annotation. annotate= adds a constant field.
  * rewrite= decides, while those keys are stored, which of them are kept
  * and under what name. A rule with no rewrite= line is left untouched.
+ *
+ * Copyright 2026 by Advens and Jeremie Jourdin.
+ *
+ * This file is part of liblognorm, released under ASL 2.0.
  */
 #ifndef LIBLOGNORM_REWRITE_H_INCLUDED
 #define LIBLOGNORM_REWRITE_H_INCLUDED
