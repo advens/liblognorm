@@ -3476,7 +3476,7 @@ cefParseExtensions(npb_t *const npb,
 		iName = i;
 		CHKR(cefParseName(npb, &i));
 
-		if(npb->str[i] != '=')
+		if(i >= npb->strLen || npb->str[i] != '=')
 			FAIL(LN_WRONGPARSER);
 		lenName = i - iName;
 		
@@ -3562,17 +3562,19 @@ cefGetHdrField(npb_t *const npb,
 {
 	int r = 0;
 	size_t i = *offs;
-	assert(npb->str[i] != '|');
+	/* The input is strLen bytes and need not be NUL-terminated: every
+	 * read checks the bound first. An empty field is valid. */
 	while(i < npb->strLen && npb->str[i] != '|') {
 		if(npb->str[i] == '\\') {
 			++i; /* skip esc char */
-			if(npb->str[i] != '\\' && npb->str[i] != '|')
+			if(i >= npb->strLen
+			   || (npb->str[i] != '\\' && npb->str[i] != '|'))
 				FAIL(LN_WRONGPARSER);
 		}
 		++i; /* scan to next delimiter */
 	}
 
-	if(npb->str[i] != '|')
+	if(i >= npb->strLen || npb->str[i] != '|')
 		FAIL(LN_WRONGPARSER);
 
 	const size_t iBegin = *offs;
