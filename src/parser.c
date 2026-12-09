@@ -214,6 +214,11 @@ ln_xml_parse(const char *str, size_t strLen, size_t offs,
 		XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
 	if(doc == NULL)
 		goto done;
+	/* A log event carries no DTD. Refusing a document that declares one
+	 * leaves no entity to expand, internal or external, whatever the
+	 * libxml2 version does by default. */
+	if(doc->intSubset != NULL || doc->extSubset != NULL)
+		goto done;
 	root_element = xmlDocGetRootElement(doc);
 	if(root_element == NULL || root_element->type != XML_ELEMENT_NODE)
 		goto done;

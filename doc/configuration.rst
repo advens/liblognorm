@@ -1095,6 +1095,43 @@ Unknown flags are rejected as invalid configuration. This is a potential
 backward-compatibility change for malformed rulebases that previously used
 extra ``json`` parser flags which were silently ignored.
 
+xml
+###
+This parses one XML document from the message. It is available when
+liblognorm is built with ``--enable-xml``. The document must start at
+the field offset with ``<``. It runs up to the last ``>`` of the
+message; anything after that byte is left for the rest of the rule.
+
+The value is an object keyed by the root element. An element with no
+element children becomes a string holding its text. An element with
+element children becomes an object, and its own text is not stored.
+Names are local names: a namespace prefix is dropped. Attributes are
+not stored. When an element has several children with the same name,
+the last one is stored. A field named ``.`` puts the root element at
+the top of the event.
+
+Example
+.......
+
+Rule (compact format)::
+
+    rule=:%field:xml%
+
+Data::
+
+   <note><to>alice</to><from>bob</from></note>
+
+Result::
+
+   { "field": { "note": { "to": "alice", "from": "bob" } } }
+
+Input that is not one well-formed document is a no-match: a missing or
+mismatched end tag, an undeclared entity, nesting deeper than the
+libxml2 limit, bytes that are not XML. A document that carries a
+``DOCTYPE`` is refused as well, so no entity is ever declared or
+expanded and no external entity or DTD is read. The parser does not use
+the network. The size of a text node is bounded by the message.
+
 alternative
 ###########
 
