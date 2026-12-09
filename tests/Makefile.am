@@ -226,6 +226,7 @@ EXTRA_DIST = exec.sh \
 	$(TESTS_SHELLSCRIPTS) \
 	$(TESTS_TURBO_SHELLS) \
 	turbo_parity.py \
+	field_xml_rewrite.sh \
 	$(REGEXP_TESTS) \
 	err_callback_cookie.sh \
 	unparsed_data_binary.c \
@@ -239,6 +240,9 @@ EXTRA_DIST = exec.sh \
 
 if ENABLE_XML
 TESTS += field_xml.sh field_xml_jsoncnf.sh
+if ENABLE_TURBO
+TESTS += field_xml_rewrite.sh
+endif
 endif
 
 if ENABLE_REGEXP

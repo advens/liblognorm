@@ -29,8 +29,7 @@
 #include <locale.h>
 #include <json.h>
 #ifdef FEATURE_XML
-int ln_xml_parse(const char *str, size_t strLen, size_t offs,
-		 struct json_object **value, size_t *parsed);
+#include "parser.h"
 #endif
 json_object *ln_turbo_field_json(const ln_fast_field_t *f);
 #if defined(__has_include)
@@ -2892,19 +2891,58 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 }
 
 #ifdef FEATURE_XML
+struct vm_xml_rw {
+	ln_vm_t *vm;
+	uint32_t first_field;
+};
+
+/* rewrite= store for %.:xml%. The value lives only for the call, so it is
+ * copied into the arena; with |lower vm_store_rewritten makes that copy. */
+static int
+vm_xml_store(void *cookie, const struct ln_rw_ent *e, const char *val,
+	     size_t len)
+{
+	struct vm_xml_rw *const c = cookie;
+	const char *v = val;
+
+	if (!e->lower || len == 0) {
+		v = ln_arena_strndup(c->vm->arena, val, len);
+		if (v == NULL)
+			return LN_NOMEM;
+	}
+	/* A full result is flagged truncated; the match goes on, as for the
+	 * CEF header fields. */
+	(void)vm_store_rewritten(c->vm, e, v, len, c->first_field);
+	return 0;
+}
+
 /* The walker stores the XML document as a JSON object. Serialize that
  * object and reuse the JSON flattener so turbo and the walker agree,
- * including a "." field name, which inlines the root keys. */
+ * including a "." field name, which inlines the root keys. With a
+ * rewrite table, %.:xml% stores the mapped elements and attributes
+ * directly, through the same walk the walker uses. */
 static int
 vm_apply_xml(ln_vm_t *vm, const ln_instr_t *inst, const char *ip,
 	     size_t remaining, size_t *out_consumed)
 {
 	struct json_object *doc = NULL;
+	const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
 	const char *rendered;
 	size_t consumed = 0;
 	size_t ignored = 0;
 	int r;
 
+	if (map != NULL) {
+		struct vm_xml_rw c;
+
+		c.vm = vm;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
+		if (ln_xml_parse_rewrite(ip, remaining, 0, map, vm_xml_store, &c,
+					 &consumed) != 0 || consumed == 0)
+			return -1;
+		*out_consumed = consumed;
+		return 0;
+	}
 	if(ln_xml_parse(ip, remaining, 0, &doc, &consumed) != 0
 	   || doc == NULL || consumed == 0)
 		return -1;

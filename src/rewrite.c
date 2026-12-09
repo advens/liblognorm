@@ -1,6 +1,6 @@
 /**
  * @file rewrite.c
- * @brief Rename keys of an inlined JSON object, CEF extensions or name-value pairs.
+ * @brief Rename keys of an inlined JSON or XML document, CEF fields or name-value pairs.
  *
  * The table for a rule is built once, when the rulebase is loaded. At match
  * time a key is one hash probe: a hit stores the ECS name, a miss stores
@@ -694,7 +694,8 @@ bind_node(ln_ctx ctx, struct ln_pdag *n, int depth)
 		struct ln_pdag *term;
 		unsigned id = 0;
 
-		if ((prs->prsid == LN_PRSID_JSON && prs->name != NULL
+		if (((prs->prsid == LN_PRSID_JSON || prs->prsid == LN_PRSID_XML)
+		     && prs->name != NULL
 		     && prs->name[0] == '.' && prs->name[1] == '\0')
 		    || prs->prsid == LN_PRSID_CEF
 		    || prs->prsid == LN_PRSID_NAMEVALUE) {
@@ -752,7 +753,7 @@ ln_rewrite_bind(ln_ctx ctx)
 			continue;
 		tag = ln_es_str2cstr(&rule->tag);
 		ln_errprintf(ctx, 0,
-			"rewrite tag '%s' is not on one %%.:json%%, %%:cef%% or %%:name-value-list%% rule",
+			"rewrite tag '%s' is not on one %%.:json%%, %%.:xml%%, %%:cef%% or %%:name-value-list%% rule",
 			tag != NULL ? tag : "?");
 		return -1;
 	}
