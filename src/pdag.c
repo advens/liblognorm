@@ -1783,16 +1783,22 @@ ln_normalize_to_str(ln_ctx ctx, const char *str, const size_t strLen,
 		ln_dbgprintf(ctx, "turbo normalize_to_str failed, fallback to walker");
 	}
 #endif
-	/* Fallback: recursive walker -> json_object -> string */
+	/* Fallback: recursive walker -> json_object -> string. A line the
+	 * walker does not match still comes back with an object (it carries
+	 * unparsed-data), so the object is freed on every path. */
 	struct json_object *json = NULL;
 	r = ln_normalize(ctx, str, strLen, &json);
 	if(r == 0 && json != NULL) {
 		const char *rendered = json_object_to_json_string_ext(json,
 			JSON_C_TO_STRING_PLAIN);
-		*json_len = strlen(rendered);
-		*json_str = strdup(rendered);
-		json_object_put(json);
+		*json_str = (rendered == NULL) ? NULL : strdup(rendered);
+		if(*json_str == NULL)
+			r = LN_NOMEM;
+		else
+			*json_len = strlen(*json_str);
 	}
+	if(json != NULL)
+		json_object_put(json);
 	return r;
 }
 
