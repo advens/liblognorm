@@ -886,6 +886,10 @@ It matches a format that closely follows the spec. The header fields
 are extracted into the field name container, all extension are
 extracted into a container called "Extensions" beneath it.
 
+A rule that carries ``rewrite=`` lines stores a flat value instead:
+only the header fields and extensions it maps, under their destination
+names. See `JSON key rewrite`_.
+
 Example
 .......
 
@@ -1354,11 +1358,11 @@ JSON key rewrite
 ----------------
 
 ``rewrite=`` renames keys of an inlined JSON object (``%.:json%``),
-keys of a CEF extension list (``%:cef%``) and names of a name-value
-list (``%:name-value-list%``) as those keys are stored. It does not add
-a constant. It is not applied to a named ``%field:json%``
-value, to the six CEF header fields, or to fields the rule parses
-itself. ``annotate=`` is unchanged.
+the header fields and extension keys of a CEF record (``%:cef%``) and
+names of a name-value list (``%:name-value-list%``) as those keys are
+stored. It does not add a constant. It is not applied to a named
+``%field:json%`` value or to fields the rule parses itself.
+``annotate=`` is unchanged.
 
 ::
 
@@ -1384,6 +1388,19 @@ The tag has to sit on one rule whose ``%.:json%``, ``%:cef%`` or
 ``%:name-value-list%`` parser is not shared with a longer rule.
 Otherwise the rulebase is rejected.
 
+For CEF, the source keys are the extension names (``src``, ``act``)
+and the names of the six header fields: ``DeviceVendor``,
+``DeviceProduct``, ``DeviceVersion``, ``SignatureID``, ``Name`` and
+``Severity``. With a table the parser value is flat: there is no
+``Extensions`` object, and each mapped header field or extension is
+stored under its destination. For ``%.:cef%`` that is the root of the
+event, so ``rewrite=cef:src=source.ip`` gives ``source.ip``; for
+``%cef:cef%`` it is ``cef.source.ip``. Unmapped header fields and
+extensions are not stored. When an extension and a header field map
+to the same destination, the extension is stored last and wins; the
+same holds for two extensions. A ``%:cef%`` rule with no ``rewrite=``
+line keeps the six header keys and the ``Extensions`` object.
+
 ::
 
     rewrite=alert:src_ip=source.ip
@@ -1393,6 +1410,8 @@ Otherwise the rulebase is rejected.
 
 ::
 
+    rewrite=cef:Name=event.action
+    rewrite=cef:Severity=event.severity
     rewrite=cef:src=source.ip
     rewrite=cef:proto=network.transport|lower
     rule=cef:%.:cef%

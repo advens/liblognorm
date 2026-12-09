@@ -1019,12 +1019,18 @@ cef_name_ok(const char *s, size_t n)
 	return 1;
 }
 
-/* Rename one CEF extension. Called only when a rewrite table is active.
- * A miss is the caller's job: it does not store the key. first_field is
- * n_fields when the extensions started; see ln_fast_set_rewritten_string. */
+/* Lengths of the six CEF header names, the rewrite= source keys for the
+ * header fields. Same order as the header name arrays of both dispatchers. */
+static const uint8_t cef_hdr_lens[6] = { 12, 13, 13, 11, 4, 8 };
+
+/* Store one value under its rewrite destination: a CEF header field or
+ * extension, a name-value pair, or an XML element or attribute. Called
+ * only when the lookup hit; a miss stores nothing. first_field is n_fields
+ * when the parser started; see ln_fast_set_rewritten_string. The value must
+ * outlive the result (input span or arena). */
 static int
-cef_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
-		    const char *val, size_t val_len, uint32_t first_field)
+vm_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
+		   const char *val, size_t val_len, uint32_t first_field)
 {
 	const char *full_name;
 	uint16_t full_len;
@@ -1260,46 +1266,6 @@ vm_set_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 	if (!full_name || !full_name[0]) return true;
 
 	return ln_fast_set_string_static(vm->result, full_name, name_len, val, len) == 0;
-}
-
-/* Store one name-value pair under its rewrite destination.
- * Called only when the lookup hit. first_field is n_fields when the pairs
- * started; see ln_fast_set_rewritten_string. */
-static int
-nv_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
-		   const char *val, size_t val_len, uint32_t first_field)
-{
-	const char *full_name;
-	uint16_t full_len;
-	char *name;
-	const char *v = val;
-	size_t n = val_len;
-
-	if (e->lower && val_len > 0) {
-		char *copy = (char *)ln_arena_alloc(vm->arena, val_len);
-		size_t i;
-
-		if (copy == NULL)
-			return -1;
-		memcpy(copy, val, val_len);
-		for (i = 0; i < val_len; i++) {
-			if (copy[i] >= 'A' && copy[i] <= 'Z')
-				copy[i] = (char)(copy[i] + 32);
-		}
-		v = copy;
-	}
-	name = ln_arena_strndup(vm->arena, e->dst, e->dlen);
-	if (name == NULL)
-		return -1;
-	if (vm->result == NULL)
-		return 0;
-	full_name = vm_build_field_name(vm, name, &full_len);
-	if (full_name == NULL || full_name[0] == '\0')
-		return 0;
-	if (ln_fast_set_rewritten_string(vm->result, first_field, full_name, full_len,
-					 v, (uint32_t)n) != 0)
-		return -1;
-	return 0;
 }
 
 /**
@@ -3628,7 +3594,7 @@ vm_exec_instr(ln_vm_t *vm)
 			if (map != NULL) {
 				const struct ln_rw_ent *e = ln_rw_lookup(map, name_start, name_len);
 
-				if (e != NULL && nv_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
+				if (e != NULL && vm_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
 					break;
 			} else {
 				/* Arena-allocate name so it outlives this stack frame */
@@ -3919,6 +3885,7 @@ vm_exec_instr(ln_vm_t *vm)
 		const char *end = vm->input_end;
 		size_t rem = remaining;
 		int hdr_idx;
+		uint32_t cef_first;
 
 		/* Fixed header field names */
 		static const char *hdr_names[6] = {
@@ -3934,6 +3901,11 @@ vm_exec_instr(ln_vm_t *vm)
 		if (name[0]) {
 			vm_push_field_ctx(vm, name, false);
 		}
+
+		/* With a rewrite table, header fields and extensions share one
+		 * flat namespace: no "Extensions" level, and an extension that
+		 * maps to a header's destination replaces it, as in the walker. */
+		cef_first = vm->result != NULL ? vm->result->n_fields : 0;
 
 		/* Parse 6 pipe-delimited header fields with escape handling */
 		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
@@ -3957,8 +3929,17 @@ vm_exec_instr(ln_vm_t *vm)
 				if (name[0]) vm_pop_field_ctx(vm);
 				return -1;
 			}
-			vm_add_string_field(vm, hdr_names[hdr_idx],
-								field_val, field_len);
+			if (map == NULL) {
+				vm_add_string_field(vm, hdr_names[hdr_idx],
+						    field_val, field_len);
+			} else {
+				const struct ln_rw_ent *e = ln_rw_lookup(map,
+					hdr_names[hdr_idx], cef_hdr_lens[hdr_idx]);
+
+				if (e != NULL)
+					(void)vm_store_rewritten(vm, e, field_val,
+								 field_len, cef_first);
+			}
 
 			if (hdr_idx < 5) {
 				/* Expect pipe separator between fields */
@@ -3984,9 +3965,11 @@ vm_exec_instr(ln_vm_t *vm)
 
 			/* Push the plain segment: the context stack composes the
 			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
+			if (map == NULL)
+				vm_push_field_ctx(vm, ext_ctx, false);
 			n_ext = 0;
-			ext_first = vm->result != NULL ? vm->result->n_fields : 0;
+			ext_first = map != NULL ? cef_first
+				: (vm->result != NULL ? vm->result->n_fields : 0);
 
 			while (p < end) {
 				const char *key_start;
@@ -4012,7 +3995,7 @@ vm_exec_instr(ln_vm_t *vm)
 				key_len = eq_off;
 				if (key_len == 0) break;
 				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					return -1;
 				}
@@ -4027,12 +4010,12 @@ vm_exec_instr(ln_vm_t *vm)
 
 					if (cef_unescape(vm, val_start, val_len, 1,
 									 &val_span, &val_len) != 0) {
-						vm_pop_field_ctx(vm);
+						if (map == NULL) vm_pop_field_ctx(vm);
 						if (name[0]) vm_pop_field_ctx(vm);
 						return -1;
 					}
 					e = ln_rw_lookup(map, key_start, key_len);
-					if (e != NULL && cef_store_rewritten(vm, e,
+					if (e != NULL && vm_store_rewritten(vm, e,
 							val_span, val_len, ext_first) != 0)
 						break;
 					n_ext++;
@@ -4043,7 +4026,7 @@ vm_exec_instr(ln_vm_t *vm)
 				if (!arena_key) break;
 				if (cef_unescape(vm, val_start, val_len, 1,
 								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					return -1;
 				}
@@ -4052,7 +4035,8 @@ vm_exec_instr(ln_vm_t *vm)
 				n_ext++;
 			}
 
-			vm_pop_field_ctx(vm); /* pop Extensions */
+			if (map == NULL)
+				vm_pop_field_ctx(vm); /* pop Extensions */
 			(void)n_ext;
 		}
 
@@ -5237,7 +5221,7 @@ ln_vm_continue(ln_vm_t *vm)
 			if (map != NULL) {
 				const struct ln_rw_ent *e = ln_rw_lookup(map, name_start, name_len);
 
-				if (e != NULL && nv_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
+				if (e != NULL && vm_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
 					break;
 			} else {
 				arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
@@ -5522,6 +5506,7 @@ ln_vm_continue(ln_vm_t *vm)
 		const char *name;
 		const char *p;
 		int hdr_idx;
+		uint32_t cef_first;
 
 		static const char *cef_hdr_names[6] = {
 			"DeviceVendor", "DeviceProduct", "DeviceVersion",
@@ -5543,6 +5528,11 @@ ln_vm_continue(ln_vm_t *vm)
 		if (name[0]) {
 			vm_push_field_ctx(vm, name, false);
 		}
+
+		/* With a rewrite table, header fields and extensions share one
+		 * flat namespace: no "Extensions" level, and an extension that
+		 * maps to a header's destination replaces it, as in the walker. */
+		cef_first = vm->result != NULL ? vm->result->n_fields : 0;
 
 		/* Parse 6 pipe-delimited header fields */
 		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
@@ -5566,8 +5556,17 @@ ln_vm_continue(ln_vm_t *vm)
 				WRITEBACK();
 				BACKTRACK();
 			}
-			vm_add_string_field(vm, cef_hdr_names[hdr_idx],
-								field_val, field_len);
+			if (map == NULL) {
+				vm_add_string_field(vm, cef_hdr_names[hdr_idx],
+						    field_val, field_len);
+			} else {
+				const struct ln_rw_ent *e = ln_rw_lookup(map,
+					cef_hdr_names[hdr_idx], cef_hdr_lens[hdr_idx]);
+
+				if (e != NULL)
+					(void)vm_store_rewritten(vm, e, field_val,
+								 field_len, cef_first);
+			}
 
 			if (hdr_idx < 5) {
 				if (UNLIKELY(p >= input_end || *p != '|')) {
@@ -5591,8 +5590,10 @@ ln_vm_continue(ln_vm_t *vm)
 
 			/* Push the plain segment: the context stack composes the
 			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
-			ext_first = vm->result != NULL ? vm->result->n_fields : 0;
+			if (map == NULL)
+				vm_push_field_ctx(vm, ext_ctx, false);
+			ext_first = map != NULL ? cef_first
+				: (vm->result != NULL ? vm->result->n_fields : 0);
 
 			while (p < input_end) {
 				const char *key_start;
@@ -5615,7 +5616,7 @@ ln_vm_continue(ln_vm_t *vm)
 				key_len = eq_off;
 				if (key_len == 0) break;
 				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					WRITEBACK();
 					BACKTRACK();
@@ -5631,13 +5632,13 @@ ln_vm_continue(ln_vm_t *vm)
 
 					if (cef_unescape(vm, val_start, val_len, 1,
 									 &val_span, &val_len) != 0) {
-						vm_pop_field_ctx(vm);
+						if (map == NULL) vm_pop_field_ctx(vm);
 						if (name[0]) vm_pop_field_ctx(vm);
 						WRITEBACK();
 						BACKTRACK();
 					}
 					e = ln_rw_lookup(map, key_start, key_len);
-					if (e != NULL && cef_store_rewritten(vm, e,
+					if (e != NULL && vm_store_rewritten(vm, e,
 							val_span, val_len, ext_first) != 0)
 						break;
 					n_ext++;
@@ -5648,7 +5649,7 @@ ln_vm_continue(ln_vm_t *vm)
 				if (!arena_key) break;
 				if (cef_unescape(vm, val_start, val_len, 1,
 								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					WRITEBACK();
 					BACKTRACK();
@@ -5658,7 +5659,8 @@ ln_vm_continue(ln_vm_t *vm)
 				n_ext++;
 			}
 
-			vm_pop_field_ctx(vm);
+			if (map == NULL)
+				vm_pop_field_ctx(vm);
 			(void)n_ext;
 		}
 

@@ -654,12 +654,24 @@ main(void)
 			"rewrite=cef:dst=destination.ip\n"
 			"rewrite=cef:spt=source.port\n"
 			"rewrite=cef:proto=network.transport|lower\n"
+			"rewrite=cef:Name=event.action\n"
+			"rewrite=cef:Severity=event.severity\n"
+			"rewrite=cef:DeviceVendor=observer.vendor|lower\n"
 			"rule=cef:%.:cef%\n";
 		static const char cef_last[] =
 			"version=2\n"
 			"rewrite=cef:src=source.ip\n"
 			"rewrite=cef:client=source.ip\n"
 			"rule=cef:%.:cef%\n";
+		static const char cef_hdr_ext[] =
+			"version=2\n"
+			"rewrite=cef:Name=event.action\n"
+			"rewrite=cef:act=event.action\n"
+			"rule=cef:%.:cef%\n";
+		static const char cef_named[] =
+			"version=2\n"
+			"rewrite=cef:src=source.ip\n"
+			"rule=cef:%cef:cef%\n";
 		const char *cef_msg =
 			"CEF:0|Vend|Prod|1.0|100|Test|5|src=203.0.113.7 dst=10.1.2.3 spt=51515 proto=TCP app=http";
 		ln_ctx wc = NULL, tc = NULL;
@@ -692,17 +704,52 @@ main(void)
 		release(wc, wd);
 		release(tc, td);
 
+		/* With a table the value is flat: mapped keys land where the
+		 * destination says, at the root for %.:cef%, and there is no
+		 * Extensions object and no unmapped header field. */
 		td = NULL;
 		wd = normalize(&wc, 0, cef_mapped, cef_msg);
 		if (turbo_built())
 			td = normalize(&tc, 1, cef_mapped, cef_msg);
-		if (!str_eq(key_of(wd, "DeviceVendor"), "Vend")
-		    || (turbo_built() && !str_eq(key_of(td, "DeviceVendor"), "Vend"))) {
-			printf("FAIL cef-hdr (%s) (%s)\n", dump(wd), dump(td));
+		absent("cef-flat", 0, wd, "Extensions");
+		absent("cef-flat", 0, wd, "DeviceVendor");
+		absent("cef-flat", 0, wd, "DeviceProduct");
+		absent("cef-flat", 0, wd, "SignatureID");
+		if (turbo_built()) {
+			absent("cef-flat", 1, td, "Extensions");
+			absent("cef-flat", 1, td, "DeviceVendor");
+			absent("cef-flat", 1, td, "DeviceProduct");
+			absent("cef-flat", 1, td, "SignatureID");
+		}
+		we = wd;
+		te = td;
+		wl = walker_leaf("cef-hdr-name", we, "event.action");
+		tl = NULL;
+		if (turbo_built())
+			tl = turbo_leaf("cef-hdr-name", te, "event.action");
+		same_leaf("cef-hdr-name", wl, tl);
+		if (wl != NULL && !str_eq(wl, "Test")) {
+			printf("FAIL cef-hdr-name/walker %s\n", dump(wl));
 			failures++;
 		}
-		we = key_of(wd, "Extensions");
-		te = key_of(td, "Extensions");
+		wl = walker_leaf("cef-hdr-sev", we, "event.severity");
+		tl = NULL;
+		if (turbo_built())
+			tl = turbo_leaf("cef-hdr-sev", te, "event.severity");
+		same_leaf("cef-hdr-sev", wl, tl);
+		if (wl != NULL && !str_eq(wl, "5")) {
+			printf("FAIL cef-hdr-sev/walker %s\n", dump(wl));
+			failures++;
+		}
+		wl = walker_leaf("cef-hdr-lower", we, "observer.vendor");
+		tl = NULL;
+		if (turbo_built())
+			tl = turbo_leaf("cef-hdr-lower", te, "observer.vendor");
+		same_leaf("cef-hdr-lower", wl, tl);
+		if (wl != NULL && !str_eq(wl, "vend")) {
+			printf("FAIL cef-hdr-lower/walker %s\n", dump(wl));
+			failures++;
+		}
 		wl = walker_leaf("cef-src", we, "source.ip");
 		tl = NULL;
 		if (turbo_built())
@@ -762,10 +809,10 @@ main(void)
 		if (turbo_built())
 			td = normalize(&tc, 1, cef_last,
 				"CEF:0|Vend|Prod|1.0|100|Test|5|src=1.1.1.1 client=2.2.2.2");
-		wl = walker_leaf("cef-last", key_of(wd, "Extensions"), "source.ip");
+		wl = walker_leaf("cef-last", wd, "source.ip");
 		tl = NULL;
 		if (turbo_built())
-			tl = turbo_leaf("cef-last", key_of(td, "Extensions"), "source.ip");
+			tl = turbo_leaf("cef-last", td, "source.ip");
 		same_leaf("cef-last", wl, tl);
 		if (wl != NULL && !str_eq(wl, "2.2.2.2")) {
 			printf("FAIL cef-last/walker %s\n", dump(wl));
@@ -775,6 +822,46 @@ main(void)
 			printf("FAIL cef-last/turbo %s\n", dump(tl));
 			failures++;
 		}
+		release(wc, wd);
+		release(tc, td);
+
+		/* An extension mapped to a header field's destination is
+		 * stored after the header and replaces it. */
+		td = NULL;
+		wd = normalize(&wc, 0, cef_hdr_ext,
+			"CEF:0|Vend|Prod|1.0|100|Test|5|act=blocked");
+		if (turbo_built())
+			td = normalize(&tc, 1, cef_hdr_ext,
+				"CEF:0|Vend|Prod|1.0|100|Test|5|act=blocked");
+		wl = walker_leaf("cef-hdr-ext", wd, "event.action");
+		tl = NULL;
+		if (turbo_built())
+			tl = turbo_leaf("cef-hdr-ext", td, "event.action");
+		same_leaf("cef-hdr-ext", wl, tl);
+		if (wl != NULL && !str_eq(wl, "blocked")) {
+			printf("FAIL cef-hdr-ext/walker %s\n", dump(wl));
+			failures++;
+		}
+		release(wc, wd);
+		release(tc, td);
+
+		/* A named field keeps the flat value under its own name. */
+		td = NULL;
+		wd = normalize(&wc, 0, cef_named, cef_msg);
+		if (turbo_built())
+			td = normalize(&tc, 1, cef_named, cef_msg);
+		wl = walker_leaf("cef-named", key_of(wd, "cef"), "source.ip");
+		tl = NULL;
+		if (turbo_built())
+			tl = turbo_leaf("cef-named", key_of(td, "cef"), "source.ip");
+		same_leaf("cef-named", wl, tl);
+		if (wl != NULL && !str_eq(wl, "203.0.113.7")) {
+			printf("FAIL cef-named/walker %s\n", dump(wl));
+			failures++;
+		}
+		absent("cef-named", 0, key_of(wd, "cef"), "Extensions");
+		if (turbo_built())
+			absent("cef-named", 1, key_of(td, "cef"), "Extensions");
 		release(wc, wd);
 		release(tc, td);
 	}

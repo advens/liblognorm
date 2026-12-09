@@ -45,8 +45,8 @@
 #include "samp.h"
 #include "helpers.h"
 
-#ifdef FEATURE_XML
 #include <limits.h>
+#ifdef FEATURE_XML
 #include <libxml/parser.h>
 #include <libxml/xmlmemory.h>
 #endif
@@ -76,6 +76,37 @@ hParseInt(const unsigned char **buf, size_t *lenBuf)
 	*buf = p;
 	*lenBuf = len;
 	return i;
+}
+
+/* Store one rewritten value under the destination of e, lowercased when
+ * the entry asks for it. A later value for the same destination replaces
+ * the earlier one. */
+static int
+rwPutJSON(struct json_object *const obj, const struct ln_rw_ent *const e,
+	const char *const val, const size_t len)
+{
+	struct json_object *json;
+	char *buf;
+
+	if(len > INT_MAX)
+		return LN_WRONGPARSER;
+	if(!e->lower) {
+		json = json_object_new_string_len(val, (int)len);
+	} else {
+		if((buf = malloc(len + 1)) == NULL)
+			return LN_NOMEM;
+		for(size_t k = 0 ; k < len ; ++k) {
+			const char c = val[k];
+			buf[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+		}
+		buf[len] = '\0';
+		json = json_object_new_string_len(buf, (int)len);
+		free(buf);
+	}
+	if(json == NULL)
+		return LN_NOMEM;
+	json_object_object_add(obj, e->dst, json);
+	return 0;
 }
 
 #ifdef FEATURE_XML
@@ -3558,7 +3589,7 @@ done:
 static int
 cefGetHdrField(npb_t *const npb,
 	size_t *const __restrict__ offs,
-	char **val)
+	char **val, size_t *const valLen)
 {
 	int r = 0;
 	size_t i = *offs;
@@ -3595,14 +3626,37 @@ cefGetHdrField(npb_t *const npb,
 		(*val)[iDst++] = npb->str[iBegin+iSrc];
 	}
 	(*val)[iDst] = 0;
+	*valLen = iDst;
 	r = 0;
 done:
 	return r;
 }
 
+/* With a rewrite table, a header field is stored under its destination
+ * when the table maps the header name, and not stored otherwise. */
+static int
+cefPutRewrittenHdr(json_object *const jroot, const struct ln_rw_tab *const tab,
+	const char *const hdrName, const size_t hdrLen,
+	const char *const val, const size_t valLen)
+{
+	const struct ln_rw_ent *const ent = ln_rw_lookup(tab, hdrName, hdrLen);
+
+	if(ent == NULL)
+		return 0;
+	return rwPutJSON(jroot, ent, val, valLen);
+}
+
 /**
  * Parser for ArcSight Common Event Format (CEF) version 0.
  * added 2015-05-05 by rgerhards, v1.1.2
+ *
+ * Without a rewrite table the value is the six header fields plus an
+ * "Extensions" object. With one, the value is flat: each header field or
+ * extension the table maps is stored under its destination name, and
+ * nothing else is stored. Header names (DeviceVendor, DeviceProduct,
+ * DeviceVersion, SignatureID, Name, Severity) are source keys like the
+ * extension names; an extension that maps to the same destination as a
+ * header field is stored after it and replaces it.
  */
 PARSER_Parse(CEF)
 	size_t i = *offs;
@@ -3612,6 +3666,8 @@ PARSER_Parse(CEF)
 	char *sigID = NULL;
 	char *name = NULL;
 	char *severity = NULL;
+	size_t vendorLen = 0, productLen = 0, versionLen = 0;
+	size_t sigIDLen = 0, nameLen = 0, severityLen = 0;
 
 	/* minimum header: "CEF:0|x|x|x|x|x|x|" -->  17 chars */
 	if(npb->strLen < i + 17 ||
@@ -3625,12 +3681,12 @@ PARSER_Parse(CEF)
 	
 	i += 6; /* position on '|' */
 
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &vendor));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &product));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &version));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &sigID));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &name));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &severity));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &vendor, &vendorLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &product, &productLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &version, &versionLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &sigID, &sigIDLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &name, &nameLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &severity, &severityLen));
 
 	while(i < npb->strLen && npb->str[i] == ' ') /* skip leading SP */
 		++i;
@@ -3655,7 +3711,26 @@ PARSER_Parse(CEF)
 	r = 0; /* success */
 
 	if(value != NULL) {
+		const struct ln_rw_tab *const tab =
+			ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
 		CHKN(*value = json_object_new_object());
+		if(tab != NULL) {
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceVendor", 12,
+				vendor, vendorLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceProduct", 13,
+				product, productLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceVersion", 13,
+				version, versionLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "SignatureID", 11,
+				sigID, sigIDLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "Name", 4,
+				name, nameLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "Severity", 8,
+				severity, severityLen));
+			i = iBeginExtensions;
+			cefParseExtensions(npb, &i, *value);
+			goto done;
+		}
 		json_object *json;
 		CHKN(json = json_object_new_string(vendor));
 		json_object_object_add(*value, "DeviceVendor", json);

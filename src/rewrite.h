@@ -1,6 +1,6 @@
 /**
  * @file rewrite.h
- * @brief Per-rule rename of inlined JSON, CEF extension and name-value keys.
+ * @brief Per-rule rename of inlined JSON, CEF header and extension, and name-value keys.
  *
  * A rewrite= line is not an annotation. annotate= adds a constant field.
  * rewrite= decides, while those keys are stored, which of them are kept
