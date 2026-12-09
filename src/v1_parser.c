@@ -3021,17 +3021,18 @@ cefGetHdrField(const char *const __restrict__ str,
 {
 	int r = 0;
 	size_t i = *offs;
-	assert(str[i] != '|');
+	/* The input is strLen bytes and need not be NUL-terminated: every
+	 * read checks the bound first. An empty field is valid. */
 	while(i < strLen && str[i] != '|') {
 		if(str[i] == '\\') {
 			++i; /* skip esc char */
-			if(str[i] != '\\' && str[i] != '|')
+			if(i >= strLen || (str[i] != '\\' && str[i] != '|'))
 				FAIL(LN_WRONGPARSER);
 		}
 		++i; /* scan to next delimiter */
 	}
 
-	if(str[i] != '|')
+	if(i >= strLen || str[i] != '|')
 		FAIL(LN_WRONGPARSER);
 
 	const size_t iBegin = *offs;
