@@ -262,10 +262,10 @@ test_long_sequential_chain_compiles(void)
 
     CHECK(rb != NULL, "alloc");
     p = rb;
-    p += sprintf(p, "version=2\nrule=:");
+    p += snprintf(p, cap, "version=2\nrule=:");
     for (i = 0; i < N - 1; i++)
-        p += sprintf(p, "%%f%03d:char-to:|%%", i);
-    sprintf(p, "%%f%03d:rest%%\n", N - 1);
+        p += snprintf(p, cap - (size_t)(p - rb), "%%f%03d:char-to:|%%", i);
+    snprintf(p, cap - (size_t)(p - rb), "%%f%03d:rest%%\n", N - 1);
 
     ctx = load_rb(rb);
     CHECK(ctx != NULL, "ctx setup");
