@@ -176,27 +176,20 @@ nomem:
 	return LN_NOMEM;
 }
 
-int
-ln_xml_parse(const char *str, size_t strLen, size_t offs,
-	     struct json_object **value, size_t *parsed)
+/* Read the document that starts at str[offs] and runs through the last
+ * '>' of the input. Returns NULL on a miss: no '<' at offs, no closing
+ * '>', a document libxml2 refuses, or one that carries a DTD. *span is
+ * the byte length handed to libxml2. The caller frees the document. */
+static xmlDocPtr
+xmlReadSpan(const char *str, size_t strLen, size_t offs, size_t *span)
 {
-	xmlDocPtr doc = NULL;
-	xmlNodePtr root_element = NULL;
-	struct json_object *json = NULL;
-	struct json_object *root_json = NULL;
+	xmlDocPtr doc;
+	xmlNodePtr root;
 	size_t newLen = 0;
-	const char *input;
-	int r = LN_WRONGPARSER;
-	int conv;
 
-	*parsed = 0;
-	if(value != NULL)
-		*value = NULL;
-	if(str == NULL || offs >= strLen)
-		return r;
-	input = str + offs;
-	if(*input != '<')
-		return r;
+	*span = 0;
+	if(str == NULL || offs >= strLen || str[offs] != '<')
+		return NULL;
 
 	/* Hand libxml2 only the span that ends at the last '>'. A missing
 	 * closer is a miss. The caller still has to consume any bytes that
@@ -208,20 +201,46 @@ ln_xml_parse(const char *str, size_t strLen, size_t offs,
 		}
 	}
 	if(newLen == 0 || newLen > (size_t)INT_MAX)
-		return r;
+		return NULL;
 
-	doc = xmlReadMemory(input, (int)newLen, "liblognorm.xml", NULL,
+	doc = xmlReadMemory(str + offs, (int)newLen, "liblognorm.xml", NULL,
 		XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
 	if(doc == NULL)
-		goto done;
+		return NULL;
 	/* A log event carries no DTD. Refusing a document that declares one
 	 * leaves no entity to expand, internal or external, whatever the
 	 * libxml2 version does by default. */
 	if(doc->intSubset != NULL || doc->extSubset != NULL)
+		goto miss;
+	root = xmlDocGetRootElement(doc);
+	if(root == NULL || root->type != XML_ELEMENT_NODE)
+		goto miss;
+	*span = newLen;
+	return doc;
+miss:
+	xmlFreeDoc(doc);
+	return NULL;
+}
+
+int
+ln_xml_parse(const char *str, size_t strLen, size_t offs,
+	     struct json_object **value, size_t *parsed)
+{
+	xmlDocPtr doc = NULL;
+	xmlNodePtr root_element;
+	struct json_object *json = NULL;
+	struct json_object *root_json = NULL;
+	size_t newLen;
+	int r = LN_WRONGPARSER;
+	int conv;
+
+	*parsed = 0;
+	if(value != NULL)
+		*value = NULL;
+	doc = xmlReadSpan(str, strLen, offs, &newLen);
+	if(doc == NULL)
 		goto done;
 	root_element = xmlDocGetRootElement(doc);
-	if(root_element == NULL || root_element->type != XML_ELEMENT_NODE)
-		goto done;
 
 	json = json_object_new_object();
 	if(json == NULL) {
@@ -253,6 +272,130 @@ done:
 	if(doc != NULL)
 		xmlFreeDoc(doc);
 	return r;
+}
+
+/* rewrite= over an XML document. The source key of an element is its
+ * dotted path from the root, local names only (Event.System.EventID);
+ * the key of an attribute is the element path, '.', '@' and the
+ * attribute's local name (Event.System.Provider.@Name). Each element
+ * with no element children and each attribute costs one hash probe. A
+ * path longer than the longest source key (511 bytes) cannot be mapped,
+ * and neither can anything below it, so that subtree is not visited. */
+struct xml_rw_walk {
+	const struct ln_rw_tab *tab;
+	ln_xml_store_fn store;
+	void *cookie;
+	char path[512];
+};
+
+/* libxml2 refuses deeper documents unless XML_PARSE_HUGE is given; this
+ * bound keeps the walk's recursion fixed whatever the library does. */
+#define LN_XML_RW_MAX_DEPTH 256
+
+static int
+xmlRwAttrs(struct xml_rw_walk *const w, xmlNode *const node, const size_t plen)
+{
+	for(xmlAttr *a = node->properties; a != NULL; a = a->next) {
+		const size_t alen = strlen((const char *)a->name);
+		const struct ln_rw_ent *e;
+		xmlChar *v;
+		int r;
+
+		if(plen + 2 + alen >= sizeof(w->path))
+			continue;
+		w->path[plen] = '.';
+		w->path[plen + 1] = '@';
+		memcpy(w->path + plen + 2, a->name, alen);
+		e = ln_rw_lookup(w->tab, w->path, plen + 2 + alen);
+		if(e == NULL)
+			continue;
+		v = xmlNodeListGetString(node->doc, a->children, 1);
+		r = w->store(w->cookie, e, (v == NULL) ? "" : (const char *)v,
+			(v == NULL) ? 0 : strlen((const char *)v));
+		if(v != NULL)
+			xmlFree(v);
+		if(r != 0)
+			return r;
+	}
+	return 0;
+}
+
+static int
+xmlRwNode(struct xml_rw_walk *const w, xmlNode *const node, size_t plen,
+	const int depth)
+{
+	const size_t nlen = strlen((const char *)node->name);
+	const size_t at = (plen == 0) ? 0 : plen + 1;
+	int r;
+
+	if(depth > LN_XML_RW_MAX_DEPTH)
+		return LN_WRONGPARSER;
+	if(at + nlen >= sizeof(w->path))
+		return 0;
+	if(plen != 0)
+		w->path[plen] = '.';
+	memcpy(w->path + at, node->name, nlen);
+	plen = at + nlen;
+
+	if(node->properties != NULL && (r = xmlRwAttrs(w, node, plen)) != 0)
+		return r;
+
+	if(!xmlNodeHasElementChildren(node)) {
+		const struct ln_rw_ent *const e = ln_rw_lookup(w->tab, w->path, plen);
+		xmlChar *content;
+
+		if(e == NULL)
+			return 0;
+		content = xmlNodeGetContent(node);
+		r = w->store(w->cookie, e,
+			(content == NULL) ? "" : (const char *)content,
+			(content == NULL) ? 0 : strlen((const char *)content));
+		if(content != NULL)
+			xmlFree(content);
+		return r;
+	}
+	for(xmlNode *child = node->children; child != NULL; child = child->next) {
+		if(child->type != XML_ELEMENT_NODE)
+			continue;
+		if((r = xmlRwNode(w, child, plen, depth + 1)) != 0)
+			return r;
+	}
+	return 0;
+}
+
+int
+ln_xml_parse_rewrite(const char *str, size_t strLen, size_t offs,
+		     const struct ln_rw_tab *tab, ln_xml_store_fn store,
+		     void *cookie, size_t *parsed)
+{
+	struct xml_rw_walk w;
+	xmlDocPtr doc;
+	size_t newLen;
+	int r;
+
+	*parsed = 0;
+	if(tab == NULL || store == NULL)
+		return LN_WRONGPARSER;
+	doc = xmlReadSpan(str, strLen, offs, &newLen);
+	if(doc == NULL)
+		return LN_WRONGPARSER;
+	w.tab = tab;
+	w.store = store;
+	w.cookie = cookie;
+	r = xmlRwNode(&w, xmlDocGetRootElement(doc), 0, 0);
+	xmlFreeDoc(doc);
+	if(r == 0)
+		*parsed = newLen;
+	return r;
+}
+
+/* Standard parser store: one flat key per mapped element or attribute. A
+ * later value for the same destination replaces the earlier one. */
+static int
+xmlRwStoreJSON(void *const cookie, const struct ln_rw_ent *const e,
+	const char *const val, const size_t len)
+{
+	return rwPutJSON(cookie, e, val, len);
 }
 #endif /* FEATURE_XML */
 
@@ -4473,7 +4616,26 @@ PARSER_Destruct(String)
 /* The document must start at '<'. Bytes after the last '>' are left for
  * the rest of the rule. */
 PARSER_Parse(XML)
-	r = ln_xml_parse(npb->str, npb->strLen, *offs, value, parsed);
-	return r;
+	const struct ln_rw_tab *tab = NULL;
+	struct json_object *obj;
+
+	/* rewrite= applies to an inlined %.:xml%, as to %.:json% */
+	if(value != NULL && npb->prs != NULL && npb->prs->name != NULL
+	   && npb->prs->name[0] == '.' && npb->prs->name[1] == '\0')
+		tab = ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
+	if(tab == NULL)
+		return ln_xml_parse(npb->str, npb->strLen, *offs, value, parsed);
+
+	*value = NULL;
+	if((obj = json_object_new_object()) == NULL)
+		return LN_NOMEM;
+	r = ln_xml_parse_rewrite(npb->str, npb->strLen, *offs, tab,
+		xmlRwStoreJSON, obj, parsed);
+	if(r != 0) {
+		json_object_put(obj);
+		return r;
+	}
+	*value = obj;
+	return 0;
 }
 #endif /* FEATURE_XML */

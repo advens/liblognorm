@@ -1110,6 +1110,10 @@ not stored. When an element has several children with the same name,
 the last one is stored. A field named ``.`` puts the root element at
 the top of the event.
 
+A ``%.:xml%`` rule that carries ``rewrite=`` lines stores only the
+elements and attributes it maps, under their destination names. See
+`JSON key rewrite`_.
+
 Example
 .......
 
@@ -1395,11 +1399,12 @@ JSON key rewrite
 ----------------
 
 ``rewrite=`` renames keys of an inlined JSON object (``%.:json%``),
-the header fields and extension keys of a CEF record (``%:cef%``) and
+elements and attributes of an inlined XML document (``%.:xml%``), the
+header fields and extension keys of a CEF record (``%:cef%``) and
 names of a name-value list (``%:name-value-list%``) as those keys are
 stored. It does not add a constant. It is not applied to a named
-``%field:json%`` value or to fields the rule parses itself.
-``annotate=`` is unchanged.
+``%field:json%`` or ``%field:xml%`` value or to fields the rule parses
+itself. ``annotate=`` is unchanged.
 
 ::
 
@@ -1421,9 +1426,9 @@ ignored. Giving one source key two destinations is rejected, for the
 same tag and across the tags of one rule (``rule=a,b:``). Repeating
 the same mapping is ignored.
 
-The tag has to sit on one rule whose ``%.:json%``, ``%:cef%`` or
-``%:name-value-list%`` parser is not shared with a longer rule.
-Otherwise the rulebase is rejected.
+The tag has to sit on one rule whose ``%.:json%``, ``%.:xml%``,
+``%:cef%`` or ``%:name-value-list%`` parser is not shared with a longer
+rule. Otherwise the rulebase is rejected.
 
 For CEF, the source keys are the extension names (``src``, ``act``)
 and the names of the six header fields: ``DeviceVendor``,
@@ -1437,6 +1442,21 @@ extensions are not stored. When an extension and a header field map
 to the same destination, the extension is stored last and wins; the
 same holds for two extensions. A ``%:cef%`` rule with no ``rewrite=``
 line keeps the six header keys and the ``Extensions`` object.
+
+For XML, the source key of an element is its dotted path from the root
+element, built from local names (a namespace prefix is dropped):
+``Event.System.EventID``. Only an element with no element children has
+a value, its text. The source key of an attribute is the path of its
+element, a dot, ``@`` and the attribute's local name:
+``Event.System.Provider.@Name``. Attributes are reachable only this
+way; the element tree stored without ``rewrite=`` does not carry them.
+Each element with no element children and each attribute is one hash
+probe. When the same path occurs more than once, for example repeated
+sibling elements, the last value is stored, as in the element tree. An
+element that is absent stores nothing, and elements may come in any
+order. A path longer than 511 bytes cannot be mapped and is skipped.
+The rules for malformed and hostile input are those of the ``xml``
+field type.
 
 ::
 
@@ -1456,6 +1476,11 @@ line keeps the six header keys and the ``Extensions`` object.
     rewrite=kv:src=source.ip
     rewrite=kv:proto=network.transport|lower
     rule=kv:%.:name-value-list%
+
+    rewrite=evt:Event.System.EventID=event.code
+    rewrite=evt:Event.System.Provider.@Name=event.provider
+    rewrite=evt:Event.System.Computer=host.name|lower
+    rule=evt:%.:xml%
 
 Examples
 --------

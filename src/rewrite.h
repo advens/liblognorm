@@ -1,6 +1,7 @@
 /**
  * @file rewrite.h
- * @brief Per-rule rename of inlined JSON, CEF header and extension, and name-value keys.
+ * @brief Per-rule rename of inlined JSON and XML, CEF header and extension, and
+ *        name-value keys.
  *
  * A rewrite= line is not an annotation. annotate= adds a constant field.
  * rewrite= decides, while those keys are stored, which of them are kept
@@ -49,7 +50,8 @@ void ln_deleteRewriteSet(ln_rewriteSet *rs);
 int ln_rewrite_add_line(ln_ctx ctx, const char *buf, size_t len, size_t offs);
 
 /**
- * Attach each rewrite tag to the unambiguous %.:json% rule that carries it.
+ * Attach each rewrite tag to the unambiguous %.:json%, %.:xml%, %:cef% or
+ * %:name-value-list% rule that carries it.
  * Call once the whole rulebase is loaded, before TurboVM compilation.
  * @returns 0 on success, -1 if a tag cannot be placed without ambiguity.
  */
@@ -67,6 +69,7 @@ unsigned ln_rewrite_id_for_parser(const struct ln_parser_s *prs);
 #define LN_PRSID_JSON 21
 #define LN_PRSID_CEF 24
 #define LN_PRSID_NAMEVALUE 26
+#define LN_PRSID_XML 32		/* present only with --enable-xml */
 
 /**
  * Rewrite table bound to the rule this parser belongs to, or NULL. Returns

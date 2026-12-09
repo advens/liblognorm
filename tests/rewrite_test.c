@@ -971,6 +971,87 @@ main(void)
 		release(tc, td);
 	}
 
+#ifdef FEATURE_XML
+	{
+		/* %.:xml%: the source key is the dotted element path from the
+		 * root, local names only; an attribute is <element>.@<name>. */
+		static const char xml_plain[] =
+			"version=2\n"
+			"rule=:%.:xml%\n";
+		static const char xml_mapped[] =
+			"version=2\n"
+			"rewrite=x:Event.System.EventID=event.code\n"
+			"rewrite=x:Event.System.Provider.@Name=event.provider\n"
+			"rewrite=x:Event.System.Computer=host.name|lower\n"
+			"rewrite=x:Event.System.Level=log.level\n"
+			"rewrite=x:Event.EventData.Data=event.reason\n"
+			"rewrite=x:Event.EventData.Data.@Name=event.kind|lower\n"
+			"rewrite=x:Event.System=event.original\n"
+			"rule=x:%.:xml%\n";
+		static const char xml_shared[] =
+			"version=2\n"
+			"rewrite=x:a=b\n"
+			"rule=x:%.:xml%\n"
+			"rule=:%.:xml% tail\n";
+		static const char xml_named[] =
+			"version=2\n"
+			"rewrite=x:a=b\n"
+			"rule=x:%doc:xml%\n";
+		const char *xmsg =
+			"<e:Event xmlns:e=\"urn:example:event\">"
+			"<System><Provider Name=\"Sample-Auth\" Guid=\"{0}\"/>"
+			"<EventID>4625</EventID><Computer>HOST-01.Example.COM</Computer>"
+			"</System><EventData><Data Name=\"First\">one</Data>"
+			"<Data Name=\"Second\">two</Data></EventData></e:Event>";
+		const char *reordered =
+			"<Event><EventData><Data>x</Data></EventData>"
+			"<System><Computer>H</Computer><EventID>7</EventID></System></Event>";
+		ln_ctx wc = NULL;
+		struct json_object *wd;
+
+		/* rewrite off: the tree is unchanged, attributes not stored */
+		wd = normalize(&wc, 0, xml_plain, xmsg);
+		if (!str_eq(key_of(key_of(key_of(wd, "Event"), "System"), "EventID"),
+			    "4625")) {
+			printf("FAIL xml-plain: %s\n", dump(wd));
+			failures++;
+		}
+		release(wc, wd);
+
+		pair("xml-elem", xml_mapped, xmsg, "event.code", 0, "4625", 0);
+		pair("xml-attr", xml_mapped, xmsg, "event.provider", 0, "Sample-Auth", 0);
+		pair("xml-lower", xml_mapped, xmsg, "host.name", 0, "host-01.example.com", 0);
+		/* repeated siblings: the last one wins, for text and attribute */
+		pair("xml-repeat", xml_mapped, xmsg, "event.reason", 0, "two", 0);
+		pair("xml-repeat-attr", xml_mapped, xmsg, "event.kind", 0, "second", 0);
+		/* order does not matter, a missing element stores nothing */
+		pair("xml-order", xml_mapped, reordered, "event.code", 0, "7", 0);
+		pair("xml-order-lower", xml_mapped, reordered, "host.name", 0, "h", 0);
+		absent_both("xml-missing", xml_mapped, xmsg, "log.level");
+		absent_both("xml-missing", xml_mapped, xmsg, "log");
+		absent_both("xml-missing-attr", xml_mapped, reordered, "event.provider");
+		/* an element with element children is not a leaf */
+		absent_both("xml-inner", xml_mapped, xmsg, "event.original");
+		/* unmapped keys are dropped, the tree is not stored */
+		absent_both("xml-drop", xml_mapped, xmsg, "Event");
+		absent_both("xml-drop", xml_mapped, xmsg, "e:Event");
+
+		expect_unparsed("xml-malformed", xml_mapped, "<Event><System></Event>");
+		expect_unparsed("xml-unclosed", xml_mapped, "<Event><System>");
+		expect_unparsed("xml-dtd", xml_mapped,
+			"<!DOCTYPE Event [<!ENTITY e \"4625\">]>"
+			"<Event><System><EventID>&e;</EventID></System></Event>");
+		expect_unparsed("xml-xxe", xml_mapped,
+			"<!DOCTYPE Event [<!ENTITY e SYSTEM \"file:///etc/hosts\">]>"
+			"<Event><System><EventID>&e;</EventID></System></Event>");
+		expect_unparsed("xml-undeclared", xml_mapped,
+			"<Event><System><EventID>&e;</EventID></System></Event>");
+
+		expect_load_fail("xml-shared-prefix", xml_shared);
+		expect_load_fail("xml-named", xml_named);
+	}
+#endif
+
 	expect_load_fail("bad-modifier", bad_mod);
 	expect_load_fail("conflict", twice);
 	expect_load_fail("shared-prefix", prefix);
