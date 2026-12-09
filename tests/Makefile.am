@@ -9,6 +9,7 @@ TESTS_TURBO_SHELLS = \
 	field_json_turbo_fieldcap.sh \
 	field_turbo_long_name.sh \
 	field_turbo_types.sh \
+	field_cef_rewrite.sh \
 	turbo_parity.sh
 
 # re-enable if we really need the c program check check_PROGRAMS = json_eq user_test
