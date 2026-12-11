@@ -8,21 +8,7 @@
  *
  * This file is part of liblognorm.
  *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- *
- * A copy of the LGPL v2.1 can be found in the file "COPYING" in this distribution.
+ * Released under ASL 2.0.
  */
 #include "config.h"
 #include "turbo_json.h"
@@ -177,7 +163,7 @@ find_escape_needed(const char *s, size_t len)
 #elif HAS_SIMD && defined(__SSE2__)
 	/* SSE2: similar approach */
 	size_t i = 0;
-	__m128i v_space = _mm_set1_epi8(0x20);
+	__m128i v_ctrl_max = _mm_set1_epi8(0x1f);
 	__m128i v_quote = _mm_set1_epi8('"');
 	__m128i v_bslash = _mm_set1_epi8('\\');
 
@@ -189,8 +175,9 @@ find_escape_needed(const char *s, size_t len)
 		 * So we cast through const void * to break the alignment chain */
 		__m128i v = _mm_loadu_si128((const __m128i *)(const void *)(s + i));
 
-		/* Check for control chars */
-		__m128i ctrl = _mm_cmplt_epi8(v, v_space);
+		/* Check for control chars: v <= 0x1f, unsigned. SSE2 has no unsigned
+		 * compare, and a signed one would also flag every byte >= 0x80. */
+		__m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(v, v_ctrl_max), v);
 		/* Check for quote and backslash */
 		__m128i quote = _mm_cmpeq_epi8(v, v_quote);
 		__m128i bslash = _mm_cmpeq_epi8(v, v_bslash);

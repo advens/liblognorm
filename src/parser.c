@@ -41,8 +41,15 @@
 #include "lognorm.h"
 #include "internal.h"
 #include "parser.h"
+#include "rewrite.h"
 #include "samp.h"
 #include "helpers.h"
+
+#include <limits.h>
+#ifdef FEATURE_XML
+#include <libxml/parser.h>
+#include <libxml/xmlmemory.h>
+#endif
 
 /* how should output values be formatted? */
 enum FMT_MODE {
@@ -70,6 +77,327 @@ hParseInt(const unsigned char **buf, size_t *lenBuf)
 	*lenBuf = len;
 	return i;
 }
+
+/* Store one rewritten value under the destination of e, lowercased when
+ * the entry asks for it. A later value for the same destination replaces
+ * the earlier one. */
+static int
+rwPutJSON(struct json_object *const obj, const struct ln_rw_ent *const e,
+	const char *const val, const size_t len)
+{
+	struct json_object *json;
+	char *buf;
+
+	if(len > INT_MAX)
+		return LN_WRONGPARSER;
+	if(!e->lower) {
+		json = json_object_new_string_len(val, (int)len);
+	} else {
+		if((buf = malloc(len + 1)) == NULL)
+			return LN_NOMEM;
+		for(size_t k = 0 ; k < len ; ++k) {
+			const char c = val[k];
+			buf[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+		}
+		buf[len] = '\0';
+		json = json_object_new_string_len(buf, (int)len);
+		free(buf);
+	}
+	if(json == NULL)
+		return LN_NOMEM;
+	json_object_object_add(obj, e->dst, json);
+	return 0;
+}
+
+#ifdef FEATURE_XML
+static int
+xmlNodeHasElementChildren(xmlNode *node)
+{
+	for(xmlNode *child = node->children; child != NULL; child = child->next) {
+		if(child->type == XML_ELEMENT_NODE)
+			return 1;
+	}
+	return 0;
+}
+
+/* Leaf text is a JSON string. Element children become an object. A later
+ * sibling with the same local name replaces the earlier one. Attributes
+ * and namespace URIs are not stored. */
+static int
+xmlNodeToJSON(xmlNode *node, struct json_object **out)
+{
+	xmlChar *content = NULL;
+	struct json_object *json = NULL;
+
+	*out = NULL;
+
+	if(!xmlNodeHasElementChildren(node)) {
+		content = xmlNodeGetContent(node);
+		json = json_object_new_string((const char *)
+			(content == NULL ? BAD_CAST "" : content));
+		if(json == NULL)
+			goto nomem;
+		*out = json;
+		json = NULL;
+		goto done;
+	}
+
+	json = json_object_new_object();
+	if(json == NULL)
+		goto nomem;
+	for(xmlNode *child = node->children; child != NULL; child = child->next) {
+		struct json_object *child_json = NULL;
+		int child_r;
+
+		if(child->type != XML_ELEMENT_NODE)
+			continue;
+		child_r = xmlNodeToJSON(child, &child_json);
+		if(child_r != 0) {
+			if(child_json != NULL)
+				json_object_put(child_json);
+			json_object_put(json);
+			json = NULL;
+			return child_r;
+		}
+		json_object_object_add(json, (const char *)child->name, child_json);
+	}
+
+	*out = json;
+	json = NULL;
+done:
+	if(content != NULL)
+		xmlFree(content);
+	if(json != NULL)
+		json_object_put(json);
+	return 0;
+nomem:
+	if(content != NULL)
+		xmlFree(content);
+	return LN_NOMEM;
+}
+
+/* Read the document that starts at str[offs] and runs through the last
+ * '>' of the input. Returns NULL on a miss: no '<' at offs, no closing
+ * '>', a document libxml2 refuses, or one that carries a DTD. *span is
+ * the byte length handed to libxml2. The caller frees the document. */
+static xmlDocPtr
+xmlReadSpan(const char *str, size_t strLen, size_t offs, size_t *span)
+{
+	xmlDocPtr doc;
+	xmlNodePtr root;
+	size_t newLen = 0;
+
+	*span = 0;
+	if(str == NULL || offs >= strLen || str[offs] != '<')
+		return NULL;
+
+	/* Hand libxml2 only the span that ends at the last '>'. A missing
+	 * closer is a miss. The caller still has to consume any bytes that
+	 * follow that closer. */
+	for(size_t i = strLen; i > offs; --i) {
+		if(str[i - 1] == '>') {
+			newLen = i - offs;
+			break;
+		}
+	}
+	if(newLen == 0 || newLen > (size_t)INT_MAX)
+		return NULL;
+
+	doc = xmlReadMemory(str + offs, (int)newLen, "liblognorm.xml", NULL,
+		XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+	if(doc == NULL)
+		return NULL;
+	/* A log event carries no DTD. Refusing a document that declares one
+	 * leaves no entity to expand, internal or external, whatever the
+	 * libxml2 version does by default. */
+	if(doc->intSubset != NULL || doc->extSubset != NULL)
+		goto miss;
+	root = xmlDocGetRootElement(doc);
+	if(root == NULL || root->type != XML_ELEMENT_NODE)
+		goto miss;
+	*span = newLen;
+	return doc;
+miss:
+	xmlFreeDoc(doc);
+	return NULL;
+}
+
+int
+ln_xml_parse(const char *str, size_t strLen, size_t offs,
+	     struct json_object **value, size_t *parsed)
+{
+	xmlDocPtr doc = NULL;
+	xmlNodePtr root_element;
+	struct json_object *json = NULL;
+	struct json_object *root_json = NULL;
+	size_t newLen;
+	int r = LN_WRONGPARSER;
+	int conv;
+
+	*parsed = 0;
+	if(value != NULL)
+		*value = NULL;
+	doc = xmlReadSpan(str, strLen, offs, &newLen);
+	if(doc == NULL)
+		goto done;
+	root_element = xmlDocGetRootElement(doc);
+
+	json = json_object_new_object();
+	if(json == NULL) {
+		r = LN_NOMEM;
+		goto done;
+	}
+	conv = xmlNodeToJSON(root_element, &root_json);
+	if(conv != 0) {
+		r = conv;
+		goto done;
+	}
+	json_object_object_add(json, (const char *)root_element->name, root_json);
+	root_json = NULL;
+
+	*parsed = newLen;
+	r = 0;
+	if(value == NULL) {
+		json_object_put(json);
+		json = NULL;
+	} else {
+		*value = json;
+		json = NULL;
+	}
+done:
+	if(root_json != NULL)
+		json_object_put(root_json);
+	if(json != NULL)
+		json_object_put(json);
+	if(doc != NULL)
+		xmlFreeDoc(doc);
+	return r;
+}
+
+/* rewrite= over an XML document. The source key of an element is its
+ * dotted path from the root, local names only (Event.System.EventID);
+ * the key of an attribute is the element path, '.', '@' and the
+ * attribute's local name (Event.System.Provider.@Name). Each element
+ * with no element children and each attribute costs one hash probe. A
+ * path longer than the longest source key (511 bytes) cannot be mapped,
+ * and neither can anything below it, so that subtree is not visited. */
+struct xml_rw_walk {
+	const struct ln_rw_tab *tab;
+	ln_xml_store_fn store;
+	void *cookie;
+	char path[512];
+};
+
+/* libxml2 refuses deeper documents unless XML_PARSE_HUGE is given; this
+ * bound keeps the walk's recursion fixed whatever the library does. */
+#define LN_XML_RW_MAX_DEPTH 256
+
+static int
+xmlRwAttrs(struct xml_rw_walk *const w, xmlNode *const node, const size_t plen)
+{
+	for(xmlAttr *a = node->properties; a != NULL; a = a->next) {
+		const size_t alen = strlen((const char *)a->name);
+		const struct ln_rw_ent *e;
+		xmlChar *v;
+		int r;
+
+		if(plen + 2 + alen >= sizeof(w->path))
+			continue;
+		w->path[plen] = '.';
+		w->path[plen + 1] = '@';
+		memcpy(w->path + plen + 2, a->name, alen);
+		e = ln_rw_lookup(w->tab, w->path, plen + 2 + alen);
+		if(e == NULL)
+			continue;
+		v = xmlNodeListGetString(node->doc, a->children, 1);
+		r = w->store(w->cookie, e, (v == NULL) ? "" : (const char *)v,
+			(v == NULL) ? 0 : strlen((const char *)v));
+		if(v != NULL)
+			xmlFree(v);
+		if(r != 0)
+			return r;
+	}
+	return 0;
+}
+
+static int
+xmlRwNode(struct xml_rw_walk *const w, xmlNode *const node, size_t plen,
+	const int depth)
+{
+	const size_t nlen = strlen((const char *)node->name);
+	const size_t at = (plen == 0) ? 0 : plen + 1;
+	int r;
+
+	if(depth > LN_XML_RW_MAX_DEPTH)
+		return LN_WRONGPARSER;
+	if(at + nlen >= sizeof(w->path))
+		return 0;
+	if(plen != 0)
+		w->path[plen] = '.';
+	memcpy(w->path + at, node->name, nlen);
+	plen = at + nlen;
+
+	if(node->properties != NULL && (r = xmlRwAttrs(w, node, plen)) != 0)
+		return r;
+
+	if(!xmlNodeHasElementChildren(node)) {
+		const struct ln_rw_ent *const e = ln_rw_lookup(w->tab, w->path, plen);
+		xmlChar *content;
+
+		if(e == NULL)
+			return 0;
+		content = xmlNodeGetContent(node);
+		r = w->store(w->cookie, e,
+			(content == NULL) ? "" : (const char *)content,
+			(content == NULL) ? 0 : strlen((const char *)content));
+		if(content != NULL)
+			xmlFree(content);
+		return r;
+	}
+	for(xmlNode *child = node->children; child != NULL; child = child->next) {
+		if(child->type != XML_ELEMENT_NODE)
+			continue;
+		if((r = xmlRwNode(w, child, plen, depth + 1)) != 0)
+			return r;
+	}
+	return 0;
+}
+
+int
+ln_xml_parse_rewrite(const char *str, size_t strLen, size_t offs,
+		     const struct ln_rw_tab *tab, ln_xml_store_fn store,
+		     void *cookie, size_t *parsed)
+{
+	struct xml_rw_walk w;
+	xmlDocPtr doc;
+	size_t newLen;
+	int r;
+
+	*parsed = 0;
+	if(tab == NULL || store == NULL)
+		return LN_WRONGPARSER;
+	doc = xmlReadSpan(str, strLen, offs, &newLen);
+	if(doc == NULL)
+		return LN_WRONGPARSER;
+	w.tab = tab;
+	w.store = store;
+	w.cookie = cookie;
+	r = xmlRwNode(&w, xmlDocGetRootElement(doc), 0, 0);
+	xmlFreeDoc(doc);
+	if(r == 0)
+		*parsed = newLen;
+	return r;
+}
+
+/* Standard parser store: one flat key per mapped element or attribute. A
+ * later value for the same destination replaces the earlier one. */
+static int
+xmlRwStoreJSON(void *const cookie, const struct ln_rw_ent *const e,
+	const char *const val, const size_t len)
+{
+	return rwPutJSON(cookie, e, val, len);
+}
+#endif /* FEATURE_XML */
 
 /* parser _parse interface
  *
@@ -2782,17 +3110,22 @@ isValidNameChar(const char c)
  * - name="value"
  * - name='value'
  * Note "name=" is valid and means a field with empty value.
- * TODO: so far, quote characters are not permitted WITHIN quoted values.
+ * With unescape set, the backslash before the quote character or before
+ * another backslash is dropped from the extracted value.
  */
 static int
 parseNameValue(npb_t *const npb,
 	size_t *const __restrict__ offs,
 	struct json_object *const __restrict__ valroot,
-	const char sep, const char ass, const bool ignore_ws)
+	const char sep, const char ass, const bool ignore_ws,
+	const bool unescape, const struct ln_rw_tab *tab)
 {
 	int r = LN_WRONGPARSER;
 	size_t i = *offs;
 	char *name = NULL;
+	char *val = NULL;
+	const char *vstr;
+	size_t vlen;
 
 	if(ignore_ws) {
 		while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
@@ -2905,14 +3238,55 @@ parseNameValue(npb_t *const npb,
 	if(valroot == NULL)
 		goto done;
 
+	vstr = npb->str + iVal;
+	vlen = lenVal;
+	if(unescape && quoting && memchr(vstr, '\\', lenVal) != NULL) {
+		size_t lenUnesc = 0;
+		CHKN(val = malloc(lenVal));
+		for(size_t j = iVal ; j < iVal + lenVal ; j++) {
+			if(npb->str[j] == '\\' && j + 1 < iVal + lenVal
+			   && (npb->str[j+1] == '\\' || npb->str[j+1] == quoting))
+				j++;
+			val[lenUnesc++] = npb->str[j];
+		}
+		vstr = val;
+		vlen = lenUnesc;
+	}
+
+	if(tab != NULL) {
+		const struct ln_rw_ent *ent = ln_rw_lookup(tab, npb->str + iName, lenName);
+		json_object *json;
+
+		if(ent == NULL)
+			goto done;
+		if(ent->lower && vlen > 0) {
+			size_t k;
+
+			CHKN(name = malloc(vlen));
+			memcpy(name, vstr, vlen);
+			for(k = 0; k < vlen; ++k) {
+				if(name[k] >= 'A' && name[k] <= 'Z')
+					name[k] = (char)(name[k] + 32);
+			}
+			CHKN(json = json_object_new_string_len(name, vlen));
+		} else {
+			CHKN(json = json_object_new_string_len(vstr, vlen));
+		}
+		json_object_object_add(valroot, ent->dst, json);
+		goto done;
+	}
+
 	CHKN(name = malloc(lenName+1));
 	memcpy(name, npb->str+iName, lenName);
 	name[lenName] = '\0';
-	json_object *json;
-	CHKN(json = json_object_new_string_len(npb->str+iVal, lenVal));
-	json_object_object_add(valroot, name, json);
+	{
+		json_object *json;
+		CHKN(json = json_object_new_string_len(vstr, vlen));
+		json_object_object_add(valroot, name, json);
+	}
 done:
 	free(name);
+	free(val);
 	return r;
 }
 
@@ -2979,6 +3353,7 @@ struct data_NameValue {
 	char sep;       /* separator (between key/value couples) */
 	char ass;	/* assignator (between key and value) */
 	bool ignore_whitespaces; /* trim surrounding whitespace for key/value */
+	bool unescape;	/* unescape \\ and \<quote> in quoted values */
 };
 
 /**
@@ -2999,15 +3374,17 @@ PARSER_Parse(NameValue)
 	const char sep = (data != NULL) ? data->sep : 0;
 	const char ass = (data != NULL) ? data->ass : 0;
 	const bool ignore_ws = (data != NULL) ? data->ignore_whitespaces : false;
+	const bool unescape = (data != NULL) ? data->unescape : false;
 
 	LN_DBGPRINTF(npb->ctx,
 		"in parse_NameValue, separator is '%c'(0x%02x) assignator is '%c'(0x%02x) "
-		"ignore_whitespaces is '%s'(%d)",
-		sep, sep, ass, ass, ignore_ws ? "true" : "false", ignore_ws);
+		"ignore_whitespaces is '%s'(%d) unescape is '%s'(%d)",
+		sep, sep, ass, ass, ignore_ws ? "true" : "false", ignore_ws,
+		unescape ? "true" : "false", unescape);
 
 	/* stage one */
 	while(i < npb->strLen) {
-		if (parseNameValue(npb, &i, NULL, sep, ass, ignore_ws) == 0 ) {
+		if (parseNameValue(npb, &i, NULL, sep, ass, ignore_ws, unescape, NULL) == 0 ) {
 			if(ignore_ws && sep != 0) {
 				while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
 					++i;
@@ -3032,8 +3409,11 @@ PARSER_Parse(NameValue)
 
 	i = *offs;
 	CHKN(*value = json_object_new_object());
+	{
+	const struct ln_rw_tab *tab = ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
+
 	while(i < npb->strLen) {
-		if (parseNameValue(npb, &i, *value, sep, ass, ignore_ws) == 0 ) {
+		if (parseNameValue(npb, &i, *value, sep, ass, ignore_ws, unescape, tab) == 0 ) {
 			if(ignore_ws && sep != 0) {
 				while(i < npb->strLen && isspace((unsigned char) npb->str[i]))
 					++i;
@@ -3046,6 +3426,7 @@ PARSER_Parse(NameValue)
 		} else {
 			break;
 		}
+	}
 	}
 
 	/* TODO: fix mem leak if alloc json fails */
@@ -3108,6 +3489,18 @@ PARSER_Construct(NameValue)
 		} else {
 			ln_errprintf(ctx, 0,
 				"name-value-list's 'ignore_whitespaces' field should be boolean");
+			r = LN_BADCONFIG;
+			goto done;
+		}
+	}
+
+	if(json_object_object_get_ex(json, "unescape", &obj) != 0) {
+		LN_DBGPRINTF(ctx, "found 'unescape' in fields");
+		if(json_object_is_type(obj, json_type_boolean) == 1) {
+			data->unescape = json_object_get_boolean(obj);
+		} else {
+			ln_errprintf(ctx, 0,
+				"name-value-list's 'unescape' field should be boolean");
 			r = LN_BADCONFIG;
 			goto done;
 		}
@@ -3225,6 +3618,12 @@ cefParseExtensionValue(npb_t *const npb,
 		}
 	}
 
+	/* a backslash that ends the message escapes nothing; the unescape
+	 * loop in cefParseExtensions() relies on every escape having a
+	 * following character */
+	if(inEscape)
+		FAIL(LN_WRONGPARSER);
+
 	/* Note: iLastWordBegin can never be at offset zero, because
 	 * the CEF header starts there!
 	 */
@@ -3277,14 +3676,21 @@ cefParseExtensions(npb_t *const npb,
 	size_t iValue, lenValue;
 	char *name = NULL;
 	char *value = NULL;
+	const struct ln_rw_tab *tab;
+
+	tab = NULL;
+	if(jroot != NULL)
+		tab = ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
 
 	while(i < npb->strLen) {
+		const struct ln_rw_ent *ent = NULL;
+
 		while(i < npb->strLen && npb->str[i] == ' ')
 			++i;
 		iName = i;
 		CHKR(cefParseName(npb, &i));
 
-		if(npb->str[i] != '=')
+		if(i >= npb->strLen || npb->str[i] != '=')
 			FAIL(LN_WRONGPARSER);
 		lenName = i - iName;
 		
@@ -3300,7 +3706,10 @@ cefParseExtensions(npb_t *const npb,
 			++i; /* skip past value */
 		}
 
-		if(jroot != NULL) {
+		/* with a rewrite table, only the keys it lists are stored */
+		if(jroot != NULL && tab != NULL)
+			ent = ln_rw_lookup(tab, npb->str + iName, lenName);
+		if(jroot != NULL && (tab == NULL || ent != NULL)) {
 			CHKN(name = malloc(sizeof(char) * (lenName + 1)));
 			memcpy(name, npb->str+iName, lenName);
 			name[lenName] = '\0';
@@ -3329,9 +3738,15 @@ cefParseExtensions(npb_t *const npb,
 				++iDst;
 			}
 			value[iDst] = '\0';
+			if(ent != NULL && ent->lower) {
+				for(size_t k = 0 ; k < iDst ; ++k) {
+					if(value[k] >= 'A' && value[k] <= 'Z')
+						value[k] = (char)(value[k] + 32);
+				}
+			}
 			json_object *json;
 			CHKN(json = json_object_new_string(value));
-			json_object_object_add(jroot, name, json);
+			json_object_object_add(jroot, (ent != NULL) ? ent->dst : name, json);
 			free(name); name = NULL;
 			free(value); value = NULL;
 		}
@@ -3357,21 +3772,23 @@ done:
 static int
 cefGetHdrField(npb_t *const npb,
 	size_t *const __restrict__ offs,
-	char **val)
+	char **val, size_t *const valLen)
 {
 	int r = 0;
 	size_t i = *offs;
-	assert(npb->str[i] != '|');
+	/* The input is strLen bytes and need not be NUL-terminated: every
+	 * read checks the bound first. An empty field is valid. */
 	while(i < npb->strLen && npb->str[i] != '|') {
 		if(npb->str[i] == '\\') {
 			++i; /* skip esc char */
-			if(npb->str[i] != '\\' && npb->str[i] != '|')
+			if(i >= npb->strLen
+			   || (npb->str[i] != '\\' && npb->str[i] != '|'))
 				FAIL(LN_WRONGPARSER);
 		}
 		++i; /* scan to next delimiter */
 	}
 
-	if(npb->str[i] != '|')
+	if(i >= npb->strLen || npb->str[i] != '|')
 		FAIL(LN_WRONGPARSER);
 
 	const size_t iBegin = *offs;
@@ -3392,14 +3809,37 @@ cefGetHdrField(npb_t *const npb,
 		(*val)[iDst++] = npb->str[iBegin+iSrc];
 	}
 	(*val)[iDst] = 0;
+	*valLen = iDst;
 	r = 0;
 done:
 	return r;
 }
 
+/* With a rewrite table, a header field is stored under its destination
+ * when the table maps the header name, and not stored otherwise. */
+static int
+cefPutRewrittenHdr(json_object *const jroot, const struct ln_rw_tab *const tab,
+	const char *const hdrName, const size_t hdrLen,
+	const char *const val, const size_t valLen)
+{
+	const struct ln_rw_ent *const ent = ln_rw_lookup(tab, hdrName, hdrLen);
+
+	if(ent == NULL)
+		return 0;
+	return rwPutJSON(jroot, ent, val, valLen);
+}
+
 /**
  * Parser for ArcSight Common Event Format (CEF) version 0.
  * added 2015-05-05 by rgerhards, v1.1.2
+ *
+ * Without a rewrite table the value is the six header fields plus an
+ * "Extensions" object. With one, the value is flat: each header field or
+ * extension the table maps is stored under its destination name, and
+ * nothing else is stored. Header names (DeviceVendor, DeviceProduct,
+ * DeviceVersion, SignatureID, Name, Severity) are source keys like the
+ * extension names; an extension that maps to the same destination as a
+ * header field is stored after it and replaces it.
  */
 PARSER_Parse(CEF)
 	size_t i = *offs;
@@ -3409,6 +3849,8 @@ PARSER_Parse(CEF)
 	char *sigID = NULL;
 	char *name = NULL;
 	char *severity = NULL;
+	size_t vendorLen = 0, productLen = 0, versionLen = 0;
+	size_t sigIDLen = 0, nameLen = 0, severityLen = 0;
 
 	/* minimum header: "CEF:0|x|x|x|x|x|x|" -->  17 chars */
 	if(npb->strLen < i + 17 ||
@@ -3422,12 +3864,12 @@ PARSER_Parse(CEF)
 	
 	i += 6; /* position on '|' */
 
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &vendor));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &product));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &version));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &sigID));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &name));
-	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &severity));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &vendor, &vendorLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &product, &productLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &version, &versionLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &sigID, &sigIDLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &name, &nameLen));
+	CHKR(cefGetHdrField(npb, &i, (value == NULL) ? NULL : &severity, &severityLen));
 
 	while(i < npb->strLen && npb->str[i] == ' ') /* skip leading SP */
 		++i;
@@ -3452,7 +3894,26 @@ PARSER_Parse(CEF)
 	r = 0; /* success */
 
 	if(value != NULL) {
+		const struct ln_rw_tab *const tab =
+			ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
 		CHKN(*value = json_object_new_object());
+		if(tab != NULL) {
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceVendor", 12,
+				vendor, vendorLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceProduct", 13,
+				product, productLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "DeviceVersion", 13,
+				version, versionLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "SignatureID", 11,
+				sigID, sigIDLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "Name", 4,
+				name, nameLen));
+			CHKR(cefPutRewrittenHdr(*value, tab, "Severity", 8,
+				severity, severityLen));
+			i = iBeginExtensions;
+			cefParseExtensions(npb, &i, *value);
+			goto done;
+		}
 		json_object *json;
 		CHKN(json = json_object_new_string(vendor));
 		json_object_object_add(*value, "DeviceVendor", json);
@@ -4185,3 +4646,31 @@ PARSER_Destruct(String)
 {
 	free(pdata);
 }
+
+#ifdef FEATURE_XML
+/* The document must start at '<'. Bytes after the last '>' are left for
+ * the rest of the rule. */
+PARSER_Parse(XML)
+	const struct ln_rw_tab *tab = NULL;
+	struct json_object *obj;
+
+	/* rewrite= applies to an inlined %.:xml%, as to %.:json% */
+	if(value != NULL && npb->prs != NULL && npb->prs->name != NULL
+	   && npb->prs->name[0] == '.' && npb->prs->name[1] == '\0')
+		tab = ln_rewrite_tab_for_parser(npb->ctx, npb->prs);
+	if(tab == NULL)
+		return ln_xml_parse(npb->str, npb->strLen, *offs, value, parsed);
+
+	*value = NULL;
+	if((obj = json_object_new_object()) == NULL)
+		return LN_NOMEM;
+	r = ln_xml_parse_rewrite(npb->str, npb->strLen, *offs, tab,
+		xmlRwStoreJSON, obj, parsed);
+	if(r != 0) {
+		json_object_put(obj);
+		return r;
+	}
+	*value = obj;
+	return 0;
+}
+#endif /* FEATURE_XML */

@@ -44,6 +44,8 @@ extern "C" {
  * Program Structure
  *============================================================================*/
 
+struct ln_rw_tab;
+
 typedef struct {
 	const ln_instr_t *code;     /**< Instruction array */
 	uint32_t          code_len; /**< Number of instructions */
@@ -54,6 +56,9 @@ typedef struct {
 									 LN_INSTR_F_NAME_POOL / OP_LITERAL_EXT /
 									 OP_FIELD_STR_TO hold a byte offset here.
 									 May be NULL. */
+	const struct ln_rw_tab *rw_tabs; /**< JSON rewrite tables. OP_FIELD_JSON
+					  * aux is a 1-based index, 0 = none. */
+	uint32_t          n_rw_tabs;
 } ln_program_t;
 
 /*============================================================================
@@ -85,6 +90,15 @@ typedef struct {
  */
 int ln_turbo_date2unix(const int kind, const char *const str, const size_t strLen,
 	const int ms, size_t *const parsed, int64_t *const ts);
+
+/*
+ * OP_FIELD_DATE aux without LN_INSTR_F_DATE_FMT: the grammar of a date stored
+ * as text. date-rfc3164 and date-rfc5424 each accept only their own format,
+ * with the standard parser's range checks.
+ */
+#define LN_DATE_AUX_ISO      1u  /* date-iso, YYYY-MM-DD */
+#define LN_DATE_AUX_RFC3164  2u
+#define LN_DATE_AUX_RFC5424  3u
 
 /*============================================================================
  * Fork State

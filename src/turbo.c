@@ -8,21 +8,7 @@
  *
  * This file is part of liblognorm.
  *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- *
- * A copy of the LGPL v2.1 can be found in the file "COPYING" in this distribution.
+ * Released under ASL 2.0.
  */
 #include "config.h"
 
@@ -43,6 +29,7 @@
 #include "turbo.h"
 #include "turbo_opcode.h"
 #include "turbo_vm.h"
+#include "rewrite.h"
 #include "turbo_result_fast.h"
 #include "turbo_arena.h"
 #include "turbo_simd.h"
@@ -128,6 +115,9 @@ struct ln_turbo_ctx_s {
 #define PRSID_CHARTO            29
 #define PRSID_CHARSEP           30
 #define PRSID_STRING            31
+#ifdef FEATURE_XML
+#define PRSID_XML               32
+#endif
 
 static ln_opcode_t
 prsid_to_opcode(prsid_t prsid)
@@ -165,6 +155,9 @@ prsid_to_opcode(prsid_t prsid)
 	case PRSID_CEE_SYSLOG:     return OP_CEE_SYSLOG;
 	case PRSID_CEF:            return OP_CEF_HDR;
 	case PRSID_CHECKPOINT:     return OP_CHECKPOINT_LEA;
+#ifdef FEATURE_XML
+	case PRSID_XML:            return OP_FIELD_XML;
+#endif
 	default:                   return OP_INVALID;
 	}
 }
@@ -556,6 +549,7 @@ struct data_NameValue {
 	char sep;   /* separator (between key/value pairs) */
 	char ass;   /* assignator (between key and value) */
 	bool ignore_whitespaces; /* trim surrounding whitespace for key/value */
+	bool unescape;           /* unescape \\ and \<quote> in quoted values */
 };
 
 /* Mirrors parser.c data_OpQuotedString. */
@@ -862,14 +856,16 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 		}
 		pc = emit(comp, &instr);
 	} else if (op == OP_FIELD_NAME_VALUE) {
-		/* name-value-list: extract sep/ass/ignore_whitespaces from parser_data */
+		/* name-value-list: extract sep/ass/ignore_whitespaces/unescape from parser_data */
 		char sep = 0, ass = 0;  /* 0 = default (whitespace sep, '=' ass) */
 		uint8_t ignore_ws = 0;
+		uint8_t unescape = 0;
 		if (prs->parser_data) {
 			struct data_NameValue *nvdata = (struct data_NameValue *)prs->parser_data;
 			sep = nvdata->sep;
 			ass = nvdata->ass;
 			ignore_ws = nvdata->ignore_whitespaces ? 1 : 0;
+			unescape = nvdata->unescape ? 1 : 0;
 		}
 		ln_instr_t instr = {0};
 		instr.op = OP_FIELD_NAME_VALUE;
@@ -877,6 +873,7 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 		instr.data.char_to.delim = (uint8_t)sep;
 		instr.data.char_to.ass   = (uint8_t)ass;
 		instr.data.char_to.ignore_ws = ignore_ws;
+		instr.data.char_to.unescape = unescape;
 		if (store_field_name(comp, &instr, instr.data.char_to.name,
 						  sizeof(instr.data.char_to.name), fname, strlen(fname)) != 0)
 			return -1;
@@ -965,6 +962,14 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 	if (pc == UINT32_MAX) return -1;
 	*out_pc = pc;
 
+	/* %.:json%, %.:xml%, %:cef% or %:name-value-list% with a rewrite=
+	 * table. aux 0 keeps every key. */
+	if (((op == OP_FIELD_JSON || op == OP_FIELD_XML)
+	     && fname[0] == '.' && fname[1] == '\0')
+	    || op == OP_CEF_HDR || op == OP_FIELD_NAME_VALUE)
+		comp->turbo->code[pc].aux =
+			(uint16_t)ln_rewrite_id_for_parser(prs);
+
 	/* string{hexdigit,lazy} stops at the first non-hex byte, not at a space.
 	 * Mapping it to a whitespace word ate "01250003:5:" as one field and
 	 * the rest of the rule failed. aux 1 selects that scan on OP_FIELD_WORD. */
@@ -1027,10 +1032,16 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 		comp->turbo->code[pc].flags |= LN_INSTR_F_DATE_FMT;
 		comp->turbo->code[pc].aux = (uint16_t)((fmt & 0xff) | (kind << 8));
 	}
-	/* Bare YYYY-MM-DD. ln_simd_timestamp wants an RFC5424/3164 clock. */
-	if (op == OP_FIELD_DATE && prs->prsid == PRSID_ISODATE
-	    && !(comp->turbo->code[pc].flags & LN_INSTR_F_DATE_FMT))
-		comp->turbo->code[pc].aux = 1;
+	/* Stored as text: each date parser keeps its own grammar. */
+	if (op == OP_FIELD_DATE
+	    && !(comp->turbo->code[pc].flags & LN_INSTR_F_DATE_FMT)) {
+		if (prs->prsid == PRSID_ISODATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_ISO;
+		else if (prs->prsid == PRSID_RFC3164DATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_RFC3164;
+		else if (prs->prsid == PRSID_RFC5424DATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_RFC5424;
+	}
 
 	return 0;
 }
@@ -1499,6 +1510,7 @@ ln_turbo_normalize_to_str(ln_ctx ctx, const char *str, size_t strLen,
 		.name = "turbo",
 		.strpool = turbo->strpool
 	};
+	prog.rw_tabs = ln_rewrite_tabs(ctx, &prog.n_rw_tabs);
 
 	/* Execute VM with fast result */
 	int r = ln_vm_exec(&turbo->vm, &prog, str, strLen, &turbo->result);
@@ -1627,6 +1639,7 @@ ln_turbo_normalize_raw(ln_ctx ctx, const char *str, size_t strLen,
 		.name = "turbo",
 		.strpool = turbo->strpool
 	};
+	prog.rw_tabs = ln_rewrite_tabs(ctx, &prog.n_rw_tabs);
 
 	/* Execute VM */
 	int r = ln_vm_exec(&turbo->vm, &prog, str, strLen, &turbo->result);
@@ -1766,6 +1779,124 @@ ln_fast_result_get_int(const ln_fast_result_t *r, const char *name,
 		}
 	}
 	return -1;
+}
+
+/* Fold a byte so that two names a case-insensitive reader could take for
+ * the same key fold the same. ASCII letters lose their case. 'I', 'i' and
+ * every byte above 0x7f share one class: strcasecmp() follows the locale,
+ * which folds those differently (the Turkish dotted and dotless i, Latin-1
+ * letters). Folding too much only turns a lookup into LN_FIND_OTHER. */
+static inline unsigned char
+ln_find_fold(const unsigned char c)
+{
+	if (c >= 0x80 || c == 'I' || c == 'i') return 0x80;
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+/* First index below n where a and b differ after ln_find_fold(), or n.
+ * *raw_eq is set when a and b are byte-identical below that index. Equal
+ * 8-byte words are skipped without folding. */
+static size_t
+ln_find_diverge(const char *a, const char *b, size_t n, int *raw_eq)
+{
+	size_t i = 0;
+	*raw_eq = 1;
+	while (i + 8 <= n) {
+		uint64_t wa, wb;
+		memcpy(&wa, a + i, 8);
+		memcpy(&wb, b + i, 8);
+		if (wa != wb) break;
+		i += 8;
+	}
+	for (; i < n; i++) {
+		if (a[i] == b[i]) continue;
+		*raw_eq = 0;
+		if (ln_find_fold((unsigned char)a[i]) != ln_find_fold((unsigned char)b[i]))
+			return i;
+	}
+	return n;
+}
+
+/* A dotted name the JSON build does not nest component by component: an
+ * empty component ("a..b", ".a", "a.") collapses there. */
+static int
+ln_find_odd_name(const char *n, size_t len)
+{
+	if (len == 0 || n[0] == '.' || n[len - 1] == '.') return 1;
+	for (size_t i = 1; i < len; i++)
+		if (n[i] == '.' && n[i - 1] == '.') return 1;
+	return 0;
+}
+
+int
+ln_fast_result_find(const ln_fast_result_t *r, const char *name, size_t nlen,
+					const char **value, size_t *vlen, int64_t *ival)
+{
+	int exact = -1;
+	int other = 0;
+
+	if (!r || !name || nlen == 0) return LN_FIND_ABSENT;
+	if (ln_find_odd_name(name, nlen)) return LN_FIND_OTHER;
+	const unsigned char first = ln_find_fold((unsigned char)name[0]);
+	/* tags become a "tags" array at the top of the object */
+	if (r->n_tags > 0 && nlen >= 4 && (nlen == 4 || name[4] == '.')) {
+		int raw_eq;
+		if (ln_find_diverge(name, "tags", 4, &raw_eq) == 4) return LN_FIND_OTHER;
+	}
+
+	for (int i = 0; i < r->n_fields; i++) {
+		const ln_fast_field_t *f = &r->fields[i];
+		const char *fn = f->name;
+		const size_t fl = f->name_len;
+		if (fn == NULL || fl == 0) continue;
+		/* Most fields differ in their first letter. The JSON build drops a
+		 * leading dot, so such a name may land anywhere. */
+		if (fn[0] == '.') {
+			other = 1;
+			continue;
+		}
+		if (ln_find_fold((unsigned char)fn[0]) != first)
+			continue;
+		int raw_eq;
+		const size_t n = fl < nlen ? fl : nlen;
+		const size_t k = ln_find_diverge(fn, name, n, &raw_eq);
+		if (k < n) {
+			/* Unrelated names, unless the field has an empty component
+			 * right there ("a..b" nests like "a.b"). */
+			if (fn[k] == '.' && fn[k - 1] == '.') other = 1;
+			continue;
+		}
+		if (fl == nlen) {
+			if (raw_eq)
+				exact = i; /* the last binding wins */
+			else
+				other = 1; /* same key for a case-insensitive reader */
+		} else if (fl < nlen) {
+			if (name[fl] == '.') other = 1; /* the field is a parent of name */
+		} else if (fn[nlen] == '.') {
+			other = 1; /* name is an object holding the field */
+		}
+	}
+	if (other) return LN_FIND_OTHER;
+	if (exact < 0) return LN_FIND_ABSENT;
+	const ln_fast_field_t *f = &r->fields[exact];
+	switch (f->type) {
+	case LN_FTYPE_STRING:
+		if (f->flags & LN_FFIELD_RAW_JSON) return LN_FIND_OTHER;
+		if (value) *value = f->v.str.ptr;
+		if (vlen) *vlen = f->v.str.len;
+		return LN_FIND_STRING;
+	case LN_FTYPE_STRING_INLINE:
+		if (f->flags & LN_FFIELD_RAW_JSON) return LN_FIND_OTHER;
+		if (value) *value = f->v.inl;
+		if (vlen) *vlen = strlen(f->v.inl);
+		return LN_FIND_STRING;
+	case LN_FTYPE_INT:
+		if (ival) *ival = f->v.i;
+		return LN_FIND_INT;
+	default:
+		return LN_FIND_OTHER;
+	}
 }
 
 int

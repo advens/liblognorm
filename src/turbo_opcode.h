@@ -125,6 +125,8 @@ typedef enum {
                               *   flags LN_INSTR_F_REPEAT_PERMIT =
                               *   permitMismatchInParser; aux bit0 =
                               *   failOnDuplicate. */
+	OP_FIELD_XML    = 0x7A,  /**< XML document, stored as a JSON object.
+	                         *   Emitted only when FEATURE_XML is on. */
 
 	/*=== Debug (0xF0-0xFF) ===*/
 	OP_NOP          = 0xF0,  /**< No operation */
@@ -175,7 +177,7 @@ typedef struct {
 			uint8_t  delim;    /**< Delimiter char (single-character set) */
 			uint8_t  ass;      /**< Assignator char (for name-value-list) */
 			uint8_t  ignore_ws;/**< name-value-list: trim surrounding whitespace */
-			uint8_t  _pad[1];
+			uint8_t  unescape; /**< name-value-list: unescape quoted values */
 		} char_to;
 
 		/* Field with a multi-byte delimiter string (OP_FIELD_STR_TO).

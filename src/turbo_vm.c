@@ -8,21 +8,7 @@
  *
  * This file is part of liblognorm.
  *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- *
- * A copy of the LGPL v2.1 can be found in the file "COPYING" in this distribution.
+ * Released under ASL 2.0.
  */
 /* config.h MUST precede the system headers: it defines _GNU_SOURCE, which is what
  * makes glibc's <stdlib.h> declare strtod_l (modern glibc has no <xlocale.h>).
@@ -31,6 +17,7 @@
 #include "turbo_vm.h"
 #include "turbo_vm_opt.h"
 #include "turbo_simd.h"
+#include "rewrite.h"
 /* enum FMT_MODE value FMT_AS_TIMESTAMP_UX_MS; kept in lockstep with parser.c. */
 #define FMT_MODE_TIMESTAMP_UX_MS 3
 #include <string.h>
@@ -41,6 +28,9 @@
 #include <time.h>
 #include <locale.h>
 #include <json.h>
+#ifdef FEATURE_XML
+#include "parser.h"
+#endif
 json_object *ln_turbo_field_json(const ln_fast_field_t *f);
 #if defined(__has_include)
 # if __has_include(<xlocale.h>)
@@ -98,6 +88,7 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_FIELD_STR_TO:   return "FIELD_STR_TO";
 	case OP_FIELD_REST:     return "FIELD_REST";
 	case OP_FIELD_JSON:     return "FIELD_JSON";
+	case OP_FIELD_XML:      return "FIELD_XML";
 	case OP_FIELD_MAC:      return "FIELD_MAC";
 	case OP_FIELD_DATE:     return "FIELD_DATE";
 	case OP_FIELD_TIME:     return "FIELD_TIME";
@@ -217,6 +208,7 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_FIELD_QUOTED:
 	case OP_FIELD_REST:
 	case OP_FIELD_JSON:
+	case OP_FIELD_XML:
 	case OP_FIELD_MAC:
 	case OP_FIELD_DATE:
 	case OP_FIELD_TIME:
@@ -502,12 +494,6 @@ turbo_scan_rfc3164(const unsigned char *p, size_t orglen, size_t *parsed,
 
 	if (len > 0 && *p == ':') { ++p; --len; }        /* tolerated extra colon */
 
-	{
-		struct tm tm;
-		const time_t now = time(NULL);
-		gmtime_r(&now, &tm);
-		d->year = tm.tm_year + 1900;                 /* RFC3164 carries no year */
-	}
 	*parsed = orglen - len;
 	return 0;
 }
@@ -581,8 +567,29 @@ ln_turbo_date2unix(const int kind, const char *const str, const size_t strLen,
 	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, parsed, &d)
 	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, parsed, &d);
 	if (r != 0) return -1;
+	if (kind != 1) {
+		struct tm tm;
+		const time_t now = time(NULL);
+
+		gmtime_r(&now, &tm);
+		d.year = tm.tm_year + 1900;                  /* RFC3164 carries no year */
+	}
 	*ts = turbo_date_to_unix(&d, ms);
 	return 0;
+}
+
+/* Length of the date-rfc3164 (kind 0) or date-rfc5424 (kind 1) at str, by
+ * the standard parser's grammar, ranges included. 0 if there is none. */
+static size_t
+turbo_date_span(const int kind, const char *const str, const size_t strLen)
+{
+	turbo_date_t d;
+	size_t parsed = 0;
+	const int r = (kind == 1)
+	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, &parsed, &d)
+	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, &parsed, &d);
+
+	return r == 0 ? parsed : 0;
 }
 
 /*============================================================================
@@ -1026,6 +1033,52 @@ cef_name_ok(const char *s, size_t n)
 	return 1;
 }
 
+/* Lengths of the six CEF header names, the rewrite= source keys for the
+ * header fields. Same order as the header name arrays of both dispatchers. */
+static const uint8_t cef_hdr_lens[6] = { 12, 13, 13, 11, 4, 8 };
+
+/* Store one value under its rewrite destination: a CEF header field or
+ * extension, a name-value pair, or an XML element or attribute. Called
+ * only when the lookup hit; a miss stores nothing. first_field is n_fields
+ * when the parser started; see ln_fast_set_rewritten_string. The value must
+ * outlive the result (input span or arena). */
+static int
+vm_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
+		   const char *val, size_t val_len, uint32_t first_field)
+{
+	const char *full_name;
+	uint16_t full_len;
+	char *name;
+	const char *v = val;
+	size_t n = val_len;
+
+	if (e->lower && val_len > 0) {
+		char *copy = (char *)ln_arena_alloc(vm->arena, val_len);
+		size_t i;
+
+		if (copy == NULL)
+			return -1;
+		memcpy(copy, val, val_len);
+		for (i = 0; i < val_len; i++) {
+			if (copy[i] >= 'A' && copy[i] <= 'Z')
+				copy[i] = (char)(copy[i] + 32);
+		}
+		v = copy;
+	}
+	name = ln_arena_strndup(vm->arena, e->dst, e->dlen);
+	if (name == NULL)
+		return -1;
+	if (vm->result == NULL)
+		return 0;
+	full_name = vm_build_field_name(vm, name, &full_len);
+	if (full_name == NULL || full_name[0] == '\0')
+		return 0;
+	if (ln_fast_set_rewritten_string(vm->result, first_field, full_name, full_len,
+					 v, (uint32_t)n) != 0)
+		return -1;
+	return 0;
+}
+
 /*
  * Remove CEF escape characters. A header field escapes only the delimiter and
  * the backslash itself; an extension value additionally spells a newline as
@@ -1081,6 +1134,40 @@ cef_unescape(ln_vm_t *vm, const char *const s, const size_t len,
 				return -1;
 			dst[di++] = c;
 		}
+	}
+	*out = dst;
+	*out_len = di;
+	return 0;
+}
+
+/*
+ * name-value-list "unescape": drop the backslash before the value's own quote
+ * character or before another backslash, as the walker does. Other sequences
+ * are kept verbatim. A value without a backslash is returned in place; an
+ * unescaped one is copied into the arena.
+ *
+ * Returns 0 on success, -1 if the arena is exhausted.
+ */
+static int
+nv_unescape(ln_vm_t *vm, const char *const s, const size_t len,
+	    const char quote, const char **const out, size_t *const out_len)
+{
+	char *dst;
+	size_t si, di = 0;
+
+	if (len == 0 || ln_simd_find_char(s, len, '\\') >= len) {
+		*out = s;
+		*out_len = len;
+		return 0;
+	}
+	dst = (char *)ln_arena_alloc(vm->arena, len);
+	if (dst == NULL)
+		return -1;
+	for (si = 0; si < len; si++) {
+		if (s[si] == '\\' && si + 1 < len
+		    && (s[si + 1] == '\\' || s[si + 1] == quote))
+			si++;
+		dst[di++] = s[si];
 	}
 	*out = dst;
 	*out_len = di;
@@ -1811,6 +1898,29 @@ parse_op_quoted(const char *buf, size_t len, size_t *start,
 	}
 }
 
+/*
+ * name-value-list: length of an unquoted value. As in the walker, the value
+ * ends at the first separator (sep, or whitespace when sep is 0) that is not
+ * escaped by an odd number of backslashes. The backslashes stay in the value.
+ */
+static size_t
+nv_unquoted_len(const char *const s, const size_t len, const char sep)
+{
+	size_t i;
+	int odd_bs = 0;
+
+	if (sep) {
+		const char *const hit = cef_find_unescaped(s, s, s + len, sep);
+		return (hit != NULL) ? (size_t)(hit - s) : len;
+	}
+	for (i = 0; i < len; i++) {
+		if (!odd_bs && isspace((unsigned char)s[i]))
+			break;
+		odd_bs = (s[i] == '\\') ? !odd_bs : 0;
+	}
+	return i;
+}
+
 static inline int
 parse_json(const char *buf, size_t len, size_t *out_len)
 {
@@ -1905,6 +2015,10 @@ typedef struct {
 	bool          validate_only;/* when set, the parser only checks that the JSON
 	                             * is well-formed and measures its byte span; it
 	                             * stores no fields */
+	const struct ln_rw_tab *map; /* NULL: store every key under its own name */
+	uint32_t      first_field;  /* n_fields when this inlined object started */
+	bool          supersedes;   /* last json_rewrite_slot appended over an
+	                             * earlier parser's field */
 } ln_json_ctx_t;
 
 /*
@@ -2093,6 +2207,142 @@ json_unescape_arena(ln_vm_t *vm, const char *s, size_t n, size_t *out_len)
 	return dst;
 }
 
+static void
+json_ascii_lower(char *s, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (s[i] >= 'A' && s[i] <= 'Z')
+			s[i] = (char)(s[i] + 32);
+	}
+}
+
+/*
+ * Resolve the name this leaf is stored under.
+ * Returns 1 and fills key/klen when the leaf is kept, 0 when a rewrite
+ * table drops it (this does not consume a field slot), -1 on arena failure.
+ * With no table the name is the dotted path, as before.
+ */
+static int
+json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, int *lower)
+{
+	const char *src;
+	size_t slen;
+
+	*lower = 0;
+	if (c->map != NULL) {
+		const struct ln_rw_ent *e = ln_rw_lookup(c->map, c->key, c->key_len);
+
+		if (e == NULL)
+			return 0;
+		src = e->dst;
+		slen = e->dlen;
+		*lower = e->lower;
+	} else {
+		src = c->key;
+		slen = c->key_len;
+	}
+	/* A rewrite replaces an existing name in place, so a full result
+	 * can still take the update. The no-map path keeps the old cap. */
+	if (c->map == NULL) {
+		if (c->full)
+			return 0;
+		if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
+			c->full = true;
+			c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+			return 0;
+		}
+	}
+	if (slen > UINT16_MAX)
+		return 0;
+	*key = ln_arena_strndup(c->vm->arena, src, slen);
+	if (*key == NULL)
+		return -1;
+	*klen = (uint16_t)slen;
+	return 1;
+}
+
+/* The rule matched: a rewrite= value marked LN_FFIELD_SUPERSEDES replaces
+ * the latest earlier field of the same name, as the walker's
+ * json_object_object_add() would have. The earlier field is removed, not
+ * just unnamed: callers walk the fields by index (mmnormalize builds $! that
+ * way) and would see an unnamed entry. The VM is done here, so no fork
+ * snapshot refers to field indices any more. */
+static void
+vm_resolve_supersedes(ln_fast_result_t *r)
+{
+	int k, j;
+
+	for (k = 0; k < (int)r->n_fields; k++) {
+		ln_fast_field_t *f = &r->fields[k];
+
+		if (!(f->flags & LN_FFIELD_SUPERSEDES))
+			continue;
+		f->flags &= (uint8_t)~LN_FFIELD_SUPERSEDES;
+		for (j = k - 1; j >= 0; j--) {
+			const ln_fast_field_t *old = &r->fields[j];
+
+			if (old->name == NULL || old->name_len != f->name_len
+			    || memcmp(old->name, f->name, f->name_len) != 0)
+				continue;
+			memmove(&r->fields[j], &r->fields[j + 1],
+				(size_t)(r->n_fields - j - 1) * sizeof(r->fields[0]));
+			r->n_fields--;
+			k--;	/* the superseding field moved down by one */
+			break;
+		}
+	}
+	r->flags &= (uint8_t)~LN_FRESULT_SUPERSEDE;
+}
+
+/* Last write wins, matching json_object_object_add on the walker.
+ * Called only when a rewrite table is active. The no-map path appends
+ * and does not scan. A slot this object stored is reused. A name an earlier
+ * parser of the rule stored gets a new slot marked LN_FFIELD_SUPERSEDES
+ * instead (see json_rewrite_mark): overwriting the earlier field in place
+ * would survive a backtrack, which only rolls n_fields back. */
+static ln_fast_field_t *
+json_rewrite_slot(ln_json_ctx_t *c, const char *name, uint16_t nlen)
+{
+	ln_fast_result_t *r = c->vm->result;
+	int i;
+
+	c->supersedes = false;
+	for (i = (int)r->n_fields - 1; i >= 0; i--) {
+		ln_fast_field_t *f = &r->fields[i];
+
+		if (f->name_len != nlen || f->name == NULL)
+			continue;
+		if (memcmp(f->name, name, nlen) != 0)
+			continue;
+		if ((uint32_t)i >= c->first_field) {
+			/* a store resets the flags: keep the mark of a slot that
+			 * already supersedes an earlier parser's field */
+			c->supersedes = (f->flags & LN_FFIELD_SUPERSEDES) != 0;
+			return f;
+		}
+		c->supersedes = true;
+		break;
+	}
+	if (r->n_fields >= LN_FAST_MAX_FIELDS) {
+		c->full = true;
+		r->flags |= LN_FRESULT_TRUNCATED;
+		return NULL;
+	}
+	return &r->fields[r->n_fields++];
+}
+
+/* Call after the value is stored in the slot json_rewrite_slot returned. */
+static void
+json_rewrite_mark(ln_json_ctx_t *c, ln_fast_field_t *f)
+{
+	if (!c->supersedes)
+		return;
+	f->flags |= LN_FFIELD_SUPERSEDES;
+	c->vm->result->flags |= LN_FRESULT_SUPERSEDE;
+}
+
 /* Emit a leaf into the flat store. key[]/key_len is the dotted path. */
 static void
 json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
@@ -2100,17 +2350,27 @@ json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	size_t vlen;
 	const char *key;
 	const char *val;
+	uint16_t klen;
+	int lower, took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &lower);
+	if (took <= 0) return;
+	val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
+	if (!val) return;
+	if (lower)
+		json_ascii_lower((char *)val, vlen);
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		ln_fast_store_string(f, key, klen, val, (uint32_t)vlen);
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
-	if (!key || !val) return;
-	if (ln_fast_add_string_static(c->vm->result, key, (uint16_t)c->key_len,
+	if (ln_fast_add_string_static(c->vm->result, key, klen,
 				      val, (uint32_t)vlen) == 0)
 		c->n_emitted++;
 }
@@ -2129,18 +2389,28 @@ json_emit_rawjson(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 {
 	const char *key;
 	const char *val;
+	uint16_t klen;
+	int lower, took;
 
 	if (c->validate_only) return 0;
-	if (c->full || c->vm->result == NULL) return 0;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return 0;
+	took = json_take_key(c, &key, &klen, &lower);
+	(void)lower;
+	if (took == 0) return 0;          /* unmapped, or the field cap */
+	if (took < 0) return -1;
+	val = ln_arena_strndup(c->vm->arena, raw, raw_len);
+	if (!val) return -1;   /* arena exhausted: caller flattens instead */
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return -1;
+		ln_fast_store_string(f, key, klen, val, (uint32_t)raw_len);
+		f->flags |= LN_FFIELD_RAW_JSON;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return 0;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	val = ln_arena_strndup(c->vm->arena, raw, raw_len);
-	if (!key || !val) return -1;   /* arena exhausted: caller flattens instead */
-	if (ln_fast_add_rawjson_static(c->vm->result, key, (uint16_t)c->key_len,
+	if (ln_fast_add_rawjson_static(c->vm->result, key, klen,
 				       val, (uint32_t)raw_len) != 0)
 		return -1;
 	c->n_emitted++;
@@ -2151,16 +2421,28 @@ static void
 json_emit_int(ln_json_ctx_t *c, int64_t v)
 {
 	const char *key;
+	uint16_t klen;
+	int lower, took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &lower);
+	(void)lower;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_INT;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.i = v;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_int_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_int_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2168,16 +2450,28 @@ static void
 json_emit_double(ln_json_ctx_t *c, double v)
 {
 	const char *key;
+	uint16_t klen;
+	int lower, took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &lower);
+	(void)lower;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_DOUBLE;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.d = v;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_double_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_double_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2223,17 +2517,28 @@ static void
 json_emit_bool(ln_json_ctx_t *c, bool v)
 {
 	const char *key;
+	uint16_t klen;
+	int lower, took;
 
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &lower);
+	(void)lower;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_BOOL;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.b = v ? 1 : 0;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_bool_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_bool_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2243,17 +2548,28 @@ static void
 json_emit_null(ln_json_ctx_t *c)
 {
 	const char *key;
+	uint16_t klen;
+	int lower, took;
 
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &lower);
+	(void)lower;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_NULL;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.i = 0;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_null_static(c->vm->result, key, (uint16_t)c->key_len) == 0)
+	if (ln_fast_add_null_static(c->vm->result, key, klen) == 0)
 		c->n_emitted++;
 }
 
@@ -2360,9 +2676,22 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 			 * otherwise-valid JSON; the key is simply not built. */
 			if (!c->validate_only) return -1;
 		} else {
+			const char *key = kstr;
+			size_t kn = klen;
+
+			/* the walker keys a member by its decoded name (libfastjson
+			 * unescapes it), so decode here too: one name for the dotted
+			 * path and for the rewrite lookup on both engines. Decoding
+			 * never grows the key, so the bound above still holds. */
+			if (!c->validate_only && memchr(kstr, '\\', klen) != NULL) {
+				key = json_unescape_arena(c->vm, kstr, klen, &kn);
+				if (key == NULL) return -1;
+				/* libfastjson keeps keys as C strings: a \u0000 ends it */
+				kn = strnlen(key, kn);
+			}
 			if (saved_len > 0) c->key[c->key_len++] = '.';
-			memcpy(c->key + c->key_len, kstr, klen);
-			c->key_len += klen;
+			memcpy(c->key + c->key_len, key, kn);
+			c->key_len += kn;
 		}
 
 		json_skip_ws(c);
@@ -2523,9 +2852,20 @@ json_parse_value(ln_json_ctx_t *c, int depth)
  * Malformed JSON fails the rule. Returns 0 on success, -1 on parse error.
  * *out_consumed is the byte span of the JSON value.
  */
+static const struct ln_rw_tab *
+vm_rewrite_tab(const ln_vm_t *vm, const ln_instr_t *inst)
+{
+	if (inst->aux == 0 || vm->prog == NULL || vm->prog->rw_tabs == NULL)
+		return NULL;
+	if (inst->aux > vm->prog->n_rw_tabs)
+		return NULL;
+	return &vm->prog->rw_tabs[inst->aux - 1];
+}
+
 static int
 vm_json_flatten(ln_vm_t *vm, const char *field_name,
-		const char *buf, size_t len, size_t *out_consumed)
+		const char *buf, size_t len, size_t *out_consumed,
+		const struct ln_rw_tab *map)
 {
 	ln_json_ctx_t c;
 	uint16_t fn_len;
@@ -2565,6 +2905,8 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 	if (inlined) {
 		/* v1 "." : emit dotted leaves at the current context (root here). */
 		c.validate_only = false;
+		c.map = map;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
 		if (json_parse_value(&c, 0) != 0) return -1;
 		json_skip_ws(&c);
 		*out_consumed = c.pos;
@@ -2619,6 +2961,77 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 	ln_fast_add_rawjson_static(vm->result, name, fn_len, val, (uint32_t)vlen);
 	return 0;
 }
+
+#ifdef FEATURE_XML
+struct vm_xml_rw {
+	ln_vm_t *vm;
+	uint32_t first_field;
+};
+
+/* rewrite= store for %.:xml%. The value lives only for the call, so it is
+ * copied into the arena; with |lower vm_store_rewritten makes that copy. */
+static int
+vm_xml_store(void *cookie, const struct ln_rw_ent *e, const char *val,
+	     size_t len)
+{
+	struct vm_xml_rw *const c = cookie;
+	const char *v = val;
+
+	if (!e->lower || len == 0) {
+		v = ln_arena_strndup(c->vm->arena, val, len);
+		if (v == NULL)
+			return LN_NOMEM;
+	}
+	/* A full result is flagged truncated; the match goes on, as for the
+	 * CEF header fields. */
+	(void)vm_store_rewritten(c->vm, e, v, len, c->first_field);
+	return 0;
+}
+
+/* The walker stores the XML document as a JSON object. Serialize that
+ * object and reuse the JSON flattener so turbo and the walker agree,
+ * including a "." field name, which inlines the root keys. With a
+ * rewrite table, %.:xml% stores the mapped elements and attributes
+ * directly, through the same walk the walker uses. */
+static int
+vm_apply_xml(ln_vm_t *vm, const ln_instr_t *inst, const char *ip,
+	     size_t remaining, size_t *out_consumed)
+{
+	struct json_object *doc = NULL;
+	const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+	const char *rendered;
+	size_t consumed = 0;
+	size_t ignored = 0;
+	int r;
+
+	if (map != NULL) {
+		struct vm_xml_rw c;
+
+		c.vm = vm;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
+		if (ln_xml_parse_rewrite(ip, remaining, 0, map, vm_xml_store, &c,
+					 &consumed) != 0 || consumed == 0)
+			return -1;
+		*out_consumed = consumed;
+		return 0;
+	}
+	if(ln_xml_parse(ip, remaining, 0, &doc, &consumed) != 0
+	   || doc == NULL || consumed == 0)
+		return -1;
+	rendered = json_object_to_json_string_ext(doc, JSON_C_TO_STRING_PLAIN);
+	if(rendered == NULL) {
+		json_object_put(doc);
+		return -1;
+	}
+	r = vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str),
+			    rendered, strlen(rendered), &ignored, NULL);
+	json_object_put(doc);
+	if(r != 0)
+		return -1;
+	*out_consumed = consumed;
+	return 0;
+}
+#endif
 
 static inline int
 parse_mac48(const char *buf, size_t len, size_t *out_len)
@@ -2691,6 +3104,8 @@ vm_exec_instr(ln_vm_t *vm)
 	case OP_MATCH:
 		vm->matched_rule = inst->data.str;
 		if (vm->result) {
+			if (vm->result->flags & LN_FRESULT_SUPERSEDE)
+				vm_resolve_supersedes(vm->result);
 			ln_fast_set_rule_id(vm->result, inst->data.str);
 		}
 		return 0;
@@ -3087,11 +3502,22 @@ vm_exec_instr(ln_vm_t *vm)
 			return 1;
 		}
 
-		if (inst->aux == 1) {
+		if (inst->aux == LN_DATE_AUX_ISO) {
 			if (ln_simd_iso_date(vm->ip, remaining, &span) != LN_SIMD_OK)
 				return -1;
 			vm_add_string_field(vm, name, span.start, span.len);
 			vm->ip += span.consumed;
+			vm->pc++;
+			return 1;
+		}
+		if (inst->aux == LN_DATE_AUX_RFC3164 || inst->aux == LN_DATE_AUX_RFC5424) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    vm->ip, remaining);
+
+			if (dlen == 0)
+				return -1;
+			vm_add_string_field(vm, name, vm->ip, dlen);
+			vm->ip += dlen;
 			vm->pc++;
 			return 1;
 		}
@@ -3110,12 +3536,29 @@ vm_exec_instr(ln_vm_t *vm)
 		size_t len;
 
 		/* SIMD-flatten nested JSON into dotted flat keys. */
-		if (vm_json_flatten(vm, name, vm->ip, remaining, &len) != 0)
+		if (vm_json_flatten(vm, name, vm->ip, remaining, &len,
+				    vm_rewrite_tab(vm, inst)) != 0)
 			return -1;
 
 		vm->ip += len;
 		vm->pc++;
 		return 1;
+	}
+
+	case OP_FIELD_XML: {
+#ifdef FEATURE_XML
+		size_t consumed;
+
+		if (vm_apply_xml(vm, inst, vm->ip, remaining, &consumed) != 0)
+			return -1;
+		vm->ip += consumed;
+		vm->pc++;
+		return 1;
+#else
+		(void)inst;
+		(void)remaining;
+		return -1;
+#endif
 	}
 
 	case OP_FIELD_MAC: {
@@ -3145,6 +3588,8 @@ vm_exec_instr(ln_vm_t *vm)
 		 * Uses SIMD primitives for scanning where possible.
 		 */
 		const char *ctx_name = turbo_iname(vm, inst, inst->data.char_to.name);
+		const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+		const uint32_t nv_first = vm->result != NULL ? vm->result->n_fields : 0;
 		const char sep = (char)inst->data.char_to.delim;  /* 0 = whitespace */
 		const char ass = (char)inst->data.char_to.ass;     /* 0 = '=' */
 		const char ass_char = ass ? ass : '=';
@@ -3243,19 +3688,18 @@ vm_exec_instr(ln_vm_t *vm)
 					/* Unterminated quote: fail */
 					break;
 				}
+				/* unescape: remove \ from \\ and \<quote>; fail
+				 * rather than drop the pair if the arena is full */
+				if (inst->data.char_to.unescape
+				    && nv_unescape(vm, val_start, val_len, quote,
+						   &val_start, &val_len) != 0) {
+					if (ctx_name[0]) vm_pop_field_ctx(vm);
+					return -1;
+				}
 			} else {
 				/* Unquoted value: scan to separator */
 				val_start = p;
-				if (sep) {
-					/* Custom separator */
-					size_t off = ln_simd_find_char(p, (size_t)(end - p), sep);
-					val_len = (off < (size_t)(end - p)) ? off : (size_t)(end - p);
-				} else {
-					/* Whitespace separator: scan to first whitespace */
-					val_len = 0;
-					while (p + val_len < end && !isspace((unsigned char)p[val_len]))
-						val_len++;
-				}
+				val_len = nv_unquoted_len(p, (size_t)(end - p), sep);
 				p += val_len;
 				/* ignore_whitespaces: trim trailing whitespace from an
 				 * unquoted value (quoted values are kept verbatim). */
@@ -3267,13 +3711,20 @@ vm_exec_instr(ln_vm_t *vm)
 			}
 
 			/* --- Store the field --- */
-			/* Arena-allocate name so it outlives this stack frame */
-			arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
-			if (!arena_name) break;
+			if (map != NULL) {
+				const struct ln_rw_ent *e = ln_rw_lookup(map, name_start, name_len);
 
-			/* Replacing add: the walker uses json_object_object_add, so a
-			 * second pair with the same name overwrites the first. */
-			vm_set_string_field(vm, arena_name, val_start, val_len);
+				if (e != NULL && vm_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
+					break;
+			} else {
+				/* Arena-allocate name so it outlives this stack frame */
+				arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
+				if (!arena_name) break;
+
+				/* Replacing add: the walker uses json_object_object_add, so a
+				 * second pair with the same name overwrites the first. */
+				vm_set_string_field(vm, arena_name, val_start, val_len);
+			}
 			n_pairs++;
 
 			/* --- Advance to the next pair ---
@@ -3549,10 +4000,12 @@ vm_exec_instr(ln_vm_t *vm)
 
 	case OP_CEF_HDR: {
 		const char *name = turbo_iname(vm, inst, inst->data.str);
+		const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
 		const char *p = vm->ip;
 		const char *end = vm->input_end;
 		size_t rem = remaining;
 		int hdr_idx;
+		uint32_t cef_first;
 
 		/* Fixed header field names */
 		static const char *hdr_names[6] = {
@@ -3568,6 +4021,11 @@ vm_exec_instr(ln_vm_t *vm)
 		if (name[0]) {
 			vm_push_field_ctx(vm, name, false);
 		}
+
+		/* With a rewrite table, header fields and extensions share one
+		 * flat namespace: no "Extensions" level, and an extension that
+		 * maps to a header's destination replaces it, as in the walker. */
+		cef_first = vm->result != NULL ? vm->result->n_fields : 0;
 
 		/* Parse 6 pipe-delimited header fields with escape handling */
 		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
@@ -3591,8 +4049,17 @@ vm_exec_instr(ln_vm_t *vm)
 				if (name[0]) vm_pop_field_ctx(vm);
 				return -1;
 			}
-			vm_add_string_field(vm, hdr_names[hdr_idx],
-								field_val, field_len);
+			if (map == NULL) {
+				vm_add_string_field(vm, hdr_names[hdr_idx],
+						    field_val, field_len);
+			} else {
+				const struct ln_rw_ent *e = ln_rw_lookup(map,
+					hdr_names[hdr_idx], cef_hdr_lens[hdr_idx]);
+
+				if (e != NULL)
+					(void)vm_store_rewritten(vm, e, field_val,
+								 field_len, cef_first);
+			}
 
 			if (hdr_idx < 5) {
 				/* Expect pipe separator between fields */
@@ -3614,11 +4081,15 @@ vm_exec_instr(ln_vm_t *vm)
 			 * (the context stack tracks only the top level). */
 			const char *ext_ctx = "Extensions";
 			int n_ext;
+			uint32_t ext_first;
 
 			/* Push the plain segment: the context stack composes the
 			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
+			if (map == NULL)
+				vm_push_field_ctx(vm, ext_ctx, false);
 			n_ext = 0;
+			ext_first = map != NULL ? cef_first
+				: (vm->result != NULL ? vm->result->n_fields : 0);
 
 			while (p < end) {
 				const char *key_start;
@@ -3644,7 +4115,7 @@ vm_exec_instr(ln_vm_t *vm)
 				key_len = eq_off;
 				if (key_len == 0) break;
 				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					return -1;
 				}
@@ -3654,12 +4125,28 @@ vm_exec_instr(ln_vm_t *vm)
 				val_start = p;
 				cef_take_extension_value(val_start, end, &val_len, &p);
 
+				if (map != NULL) {
+					const struct ln_rw_ent *e;
+
+					if (cef_unescape(vm, val_start, val_len, 1,
+									 &val_span, &val_len) != 0) {
+						if (map == NULL) vm_pop_field_ctx(vm);
+						if (name[0]) vm_pop_field_ctx(vm);
+						return -1;
+					}
+					e = ln_rw_lookup(map, key_start, key_len);
+					if (e != NULL && vm_store_rewritten(vm, e,
+							val_span, val_len, ext_first) != 0)
+						break;
+					n_ext++;
+					continue;
+				}
 				arena_key = ln_arena_strndup(vm->arena,
 							key_start, key_len);
 				if (!arena_key) break;
 				if (cef_unescape(vm, val_start, val_len, 1,
 								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					return -1;
 				}
@@ -3668,7 +4155,8 @@ vm_exec_instr(ln_vm_t *vm)
 				n_ext++;
 			}
 
-			vm_pop_field_ctx(vm); /* pop Extensions */
+			if (map == NULL)
+				vm_pop_field_ctx(vm); /* pop Extensions */
 			(void)n_ext;
 		}
 
@@ -3764,8 +4252,9 @@ vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
 /*
  * Length-bounded reparse of a RAW_JSON span. write_field_value emits the
  * same span verbatim; a named repeat has to reify it as a json_object.
- * Fall back to the raw string if the span is not valid JSON, so the field
- * is never silently dropped to null.
+ * A span holding JSON null gives NULL, the null value. Any other span that
+ * is not valid JSON falls back to the raw string, so the field is never
+ * silently dropped to null.
  */
 static json_object *
 vm_parse_raw_json(const char *s, uint32_t slen)
@@ -3778,6 +4267,19 @@ vm_parse_raw_json(const char *s, uint32_t slen)
 	jtok = json_tokener_new();
 	if (jtok != NULL) {
 		jval = json_tokener_parse_ex(jtok, s, (int)slen);
+		/* A bare number, true, false or null has no closing delimiter,
+		 * so the tokener waits for more input. Feeding the terminating
+		 * NUL ends the value; a JSON null then comes back as NULL with
+		 * success, which is what vm_field_json returns for a null. */
+		if (jval == NULL
+		    && fjson_tokener_get_error(jtok) == fjson_tokener_continue) {
+			jval = json_tokener_parse_ex(jtok, "", 1);
+			if (jval == NULL
+			    && fjson_tokener_get_error(jtok) == fjson_tokener_success) {
+				json_tokener_free(jtok);
+				return NULL;
+			}
+		}
 		json_tokener_free(jtok);
 	}
 	if (jval != NULL)
@@ -4089,6 +4591,8 @@ ln_vm_continue(ln_vm_t *vm)
 		const ln_instr_t *inst = INST();
 		vm->matched_rule = inst->data.str;
 		if (vm->result) {
+			if (vm->result->flags & LN_FRESULT_SUPERSEDE)
+				vm_resolve_supersedes(vm->result);
 			ln_fast_set_rule_id(vm->result, inst->data.str);
 		}
 		WRITEBACK();
@@ -4561,13 +5065,33 @@ ln_vm_continue(ln_vm_t *vm)
 		 * On parse failure BACKTRACK restores result->n_fields from the
 		 * fork snapshot, rolling back any partially-emitted leaves. */
 		if (UNLIKELY(vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str), ip,
-					     REMAINING(), &len) != 0)) {
+					     REMAINING(), &len, vm_rewrite_tab(vm, inst)) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
 		ip += len;
 		pc++;
 		DISPATCH();
+	}
+
+	CASE(field_xml) {
+#ifdef FEATURE_XML
+		const ln_instr_t *inst = INST();
+		size_t consumed;
+
+		vm->ip = ip;
+		if (UNLIKELY(vm_apply_xml(vm, inst, ip, REMAINING(), &consumed) != 0)) {
+			WRITEBACK();
+			BACKTRACK();
+		}
+		ip += consumed;
+		pc++;
+		DISPATCH();
+#else
+		(void)ip;
+		WRITEBACK();
+		BACKTRACK();
+#endif
 	}
 
 	CASE(field_mac) {
@@ -4676,7 +5200,23 @@ ln_vm_continue(ln_vm_t *vm)
 			pc++;
 			DISPATCH();
 		}
-		if (UNLIKELY(inst->aux == 1)) {
+		if (LIKELY(inst->aux == LN_DATE_AUX_RFC3164
+			   || inst->aux == LN_DATE_AUX_RFC5424)) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    ip, REMAINING());
+
+			if (UNLIKELY(dlen == 0)) {
+				WRITEBACK();
+				BACKTRACK();
+			}
+			vm->ip = ip;
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    ip, dlen);
+			ip += dlen;
+			pc++;
+			DISPATCH();
+		}
+		if (UNLIKELY(inst->aux == LN_DATE_AUX_ISO)) {
 			if (UNLIKELY(ln_simd_iso_date(ip, REMAINING(), &span) != LN_SIMD_OK)) {
 				WRITEBACK();
 				BACKTRACK();
@@ -4713,6 +5253,8 @@ ln_vm_continue(ln_vm_t *vm)
 		 * which read vm state.
 		 */
 		const ln_instr_t *inst = INST();
+		const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+		const uint32_t nv_first = vm->result != NULL ? vm->result->n_fields : 0;
 		const char *ctx_name;
 		const char *p;
 		const char *end;
@@ -4807,16 +5349,18 @@ ln_vm_continue(ln_vm_t *vm)
 				} else {
 					break;
 				}
+				/* unescape: remove \ from \\ and \<quote>; fail
+				 * rather than drop the pair if the arena is full */
+				if (inst->data.char_to.unescape
+				    && nv_unescape(vm, val_start, val_len, quote,
+						   &val_start, &val_len) != 0) {
+					if (ctx_name[0]) vm_pop_field_ctx(vm);
+					WRITEBACK();
+					BACKTRACK();
+				}
 			} else {
 				val_start = p;
-				if (sep) {
-					size_t off = ln_simd_find_char(p, (size_t)(end - p), sep);
-					val_len = (off < (size_t)(end - p)) ? off : (size_t)(end - p);
-				} else {
-					val_len = 0;
-					while (p + val_len < end && !isspace((unsigned char)p[val_len]))
-						val_len++;
-				}
+				val_len = nv_unquoted_len(p, (size_t)(end - p), sep);
 				p += val_len;
 				/* ignore_whitespaces: trim trailing ws from unquoted value */
 				if (ignore_ws) {
@@ -4826,11 +5370,16 @@ ln_vm_continue(ln_vm_t *vm)
 				}
 			}
 
-			/* Arena-allocate name so it outlives this stack frame */
-			arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
-			if (!arena_name) break;
+			if (map != NULL) {
+				const struct ln_rw_ent *e = ln_rw_lookup(map, name_start, name_len);
 
-			vm_set_string_field(vm, arena_name, val_start, val_len);
+				if (e != NULL && vm_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
+					break;
+			} else {
+				arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
+				if (!arena_name) break;
+				vm_set_string_field(vm, arena_name, val_start, val_len);
+			}
 			n_pairs++;
 
 			/* Advance to the next pair (see scalar handler for rationale). */
@@ -5105,9 +5654,11 @@ ln_vm_continue(ln_vm_t *vm)
 		 * 6 pipe-delimited fields with escape handling, then key=value extensions.
 		 */
 		const ln_instr_t *inst = INST();
+		const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
 		const char *name;
 		const char *p;
 		int hdr_idx;
+		uint32_t cef_first;
 
 		static const char *cef_hdr_names[6] = {
 			"DeviceVendor", "DeviceProduct", "DeviceVersion",
@@ -5129,6 +5680,11 @@ ln_vm_continue(ln_vm_t *vm)
 		if (name[0]) {
 			vm_push_field_ctx(vm, name, false);
 		}
+
+		/* With a rewrite table, header fields and extensions share one
+		 * flat namespace: no "Extensions" level, and an extension that
+		 * maps to a header's destination replaces it, as in the walker. */
+		cef_first = vm->result != NULL ? vm->result->n_fields : 0;
 
 		/* Parse 6 pipe-delimited header fields */
 		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
@@ -5152,8 +5708,17 @@ ln_vm_continue(ln_vm_t *vm)
 				WRITEBACK();
 				BACKTRACK();
 			}
-			vm_add_string_field(vm, cef_hdr_names[hdr_idx],
-								field_val, field_len);
+			if (map == NULL) {
+				vm_add_string_field(vm, cef_hdr_names[hdr_idx],
+						    field_val, field_len);
+			} else {
+				const struct ln_rw_ent *e = ln_rw_lookup(map,
+					cef_hdr_names[hdr_idx], cef_hdr_lens[hdr_idx]);
+
+				if (e != NULL)
+					(void)vm_store_rewritten(vm, e, field_val,
+								 field_len, cef_first);
+			}
 
 			if (hdr_idx < 5) {
 				if (UNLIKELY(p >= input_end || *p != '|')) {
@@ -5173,10 +5738,14 @@ ln_vm_continue(ln_vm_t *vm)
 			 * (the context stack tracks only the top level). */
 			const char *ext_ctx = "Extensions";
 			int n_ext = 0;
+			uint32_t ext_first;
 
 			/* Push the plain segment: the context stack composes the
 			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
+			if (map == NULL)
+				vm_push_field_ctx(vm, ext_ctx, false);
+			ext_first = map != NULL ? cef_first
+				: (vm->result != NULL ? vm->result->n_fields : 0);
 
 			while (p < input_end) {
 				const char *key_start;
@@ -5199,7 +5768,7 @@ ln_vm_continue(ln_vm_t *vm)
 				key_len = eq_off;
 				if (key_len == 0) break;
 				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					WRITEBACK();
 					BACKTRACK();
@@ -5210,12 +5779,29 @@ ln_vm_continue(ln_vm_t *vm)
 				val_start = p;
 				cef_take_extension_value(val_start, input_end, &val_len, &p);
 
+				if (map != NULL) {
+					const struct ln_rw_ent *e;
+
+					if (cef_unescape(vm, val_start, val_len, 1,
+									 &val_span, &val_len) != 0) {
+						if (map == NULL) vm_pop_field_ctx(vm);
+						if (name[0]) vm_pop_field_ctx(vm);
+						WRITEBACK();
+						BACKTRACK();
+					}
+					e = ln_rw_lookup(map, key_start, key_len);
+					if (e != NULL && vm_store_rewritten(vm, e,
+							val_span, val_len, ext_first) != 0)
+						break;
+					n_ext++;
+					continue;
+				}
 				arena_key = ln_arena_strndup(vm->arena,
 							key_start, key_len);
 				if (!arena_key) break;
 				if (cef_unescape(vm, val_start, val_len, 1,
 								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
+					if (map == NULL) vm_pop_field_ctx(vm);
 					if (name[0]) vm_pop_field_ctx(vm);
 					WRITEBACK();
 					BACKTRACK();
@@ -5225,7 +5811,8 @@ ln_vm_continue(ln_vm_t *vm)
 				n_ext++;
 			}
 
-			vm_pop_field_ctx(vm);
+			if (map == NULL)
+				vm_pop_field_ctx(vm);
 			(void)n_ext;
 		}
 
@@ -5292,7 +5879,7 @@ ln_vm_continue(ln_vm_t *vm)
 
 		/* SIMD-flatten the CEE JSON body into dotted flat keys. */
 		vm->ip = ip;
-		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len) != 0)) {
+		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len, NULL) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}

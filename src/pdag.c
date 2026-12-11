@@ -103,7 +103,10 @@ static struct ln_parser_info parser_lookup_table[] = {
 	PARSER_ENTRY("string-to", StringTo, 32),
 	PARSER_ENTRY("char-to", CharTo, 32),
 	PARSER_ENTRY("char-sep", CharSeparated, 32),
-	PARSER_ENTRY("string", String, 32)
+	PARSER_ENTRY("string", String, 32),
+#ifdef FEATURE_XML
+	PARSER_ENTRY_NO_DATA("xml", XML, 4),
+#endif
 };
 #define NPARSERS (sizeof(parser_lookup_table)/sizeof(struct ln_parser_info))
 #define DFLT_USR_PARSER_PRIO 30000 /**< default priority if user has not specified it */
@@ -1321,8 +1324,13 @@ addUnparsedField(ln_ctx ctx, const char *str, const size_t strLen, const size_t 
 	struct json_object *value;
 
 	CHKR(addOriginalMsg(str, strLen, json));
-	
-	value = json_object_new_string(str + offs);
+
+	/* str is a length, not a C string. json_object_new_string() would
+	 * strlen() past a buffer that is not NUL-terminated. */
+	{
+		const size_t from = (offs > strLen) ? strLen : offs;
+		value = json_object_new_string_len(str + from, strLen - from);
+	}
 	if (value == NULL) {
 		goto done;
 	}
@@ -1392,6 +1400,31 @@ fixJSON(struct ln_pdag *dag,
 		}
 		*value = NULL;
 	} else if(prs->name[0] == '.' && prs->name[1] == '\0') {
+		/* only an inlined %.:json% object is renamed. Other inlined
+		 * parsers (custom types; CEF and name-value-list, which rewrite
+		 * their keys while they store them) keep their fields here */
+		const struct ln_rw_tab *rtab = (prs->prsid == LN_PRSID_JSON)
+			? ln_rewrite_tab_for_parser(dag->ctx, prs) : NULL;
+		if (rtab != NULL && json_object_get_type(*value) == json_type_object) {
+			if (ln_rewrite_merge(json, *value, rtab, failOnDuplicate) != 0) {
+				json_object_put(*value);
+				*value = NULL;
+				goto done;
+			}
+			json_object_put(*value);
+			*value = NULL;
+			r = 0;
+			goto done;
+		}
+		if (rtab != NULL) {
+			/* Top-level array (or scalar): no object key to rename.
+			 * Drop it, matching the turbo walker, which only keeps
+			 * mapped leaves. */
+			json_object_put(*value);
+			*value = NULL;
+			r = 0;
+			goto done;
+		}
 		if(json_object_get_type(*value) == json_type_object) {
 			struct json_object_iterator it = json_object_iter_begin(*value);
 			struct json_object_iterator itEnd = json_object_iter_end(*value);
@@ -1542,8 +1575,12 @@ tryParser(npb_t *const __restrict__ npb,
 		es_addBuf(&npb->astats.exec_path, "[R:USR],", 8);
 		#endif
 	} else {
+		const struct ln_parser_s *saved = npb->prs;
+
+		npb->prs = prs;
 		r = parser_lookup_table[prs->prsid].parser(npb,
 			offs, prs->parser_data, parser_name, pParsed, (prs->name == NULL) ? NULL : value);
+		npb->prs = saved;
 	}
 done:
 	LN_DBGPRINTF(npb->ctx, "parser lookup returns %d, pParsed %zu", r, *pParsed);
@@ -1746,16 +1783,22 @@ ln_normalize_to_str(ln_ctx ctx, const char *str, const size_t strLen,
 		ln_dbgprintf(ctx, "turbo normalize_to_str failed, fallback to walker");
 	}
 #endif
-	/* Fallback: recursive walker -> json_object -> string */
+	/* Fallback: recursive walker -> json_object -> string. A line the
+	 * walker does not match still comes back with an object (it carries
+	 * unparsed-data), so the object is freed on every path. */
 	struct json_object *json = NULL;
 	r = ln_normalize(ctx, str, strLen, &json);
 	if(r == 0 && json != NULL) {
 		const char *rendered = json_object_to_json_string_ext(json,
 			JSON_C_TO_STRING_PLAIN);
-		*json_len = strlen(rendered);
-		*json_str = strdup(rendered);
-		json_object_put(json);
+		*json_str = (rendered == NULL) ? NULL : strdup(rendered);
+		if(*json_str == NULL)
+			r = LN_NOMEM;
+		else
+			*json_len = strlen(*json_str);
 	}
+	if(json != NULL)
+		json_object_put(json);
 	return r;
 }
 

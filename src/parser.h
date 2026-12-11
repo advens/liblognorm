@@ -80,8 +80,32 @@ PARSERDEF_NO_DATA(MAC48);
 PARSERDEF_NO_DATA(CEF);
 PARSERDEF(CheckpointLEA);
 PARSERDEF(NameValue);
+#ifdef FEATURE_XML
+PARSERDEF_NO_DATA(XML);
+#endif
 
 #undef PARSERDEF_NO_DATA
+
+#ifdef FEATURE_XML
+/* One XML document at str[offs] becomes a JSON object {rootName: ...}.
+ * *parsed is the byte length through the last '>' of that span.
+ * Namespaces are not represented: the same local name overwrites. */
+int ln_xml_parse(const char *str, size_t strLen, size_t offs,
+		 struct json_object **value, size_t *parsed);
+
+struct ln_rw_tab;
+struct ln_rw_ent;
+/* Called once per element or attribute the table maps, in document
+ * order. val holds len bytes and lives only for the call. Returns 0,
+ * or an LN_* error that ends the parse. */
+typedef int (*ln_xml_store_fn)(void *cookie, const struct ln_rw_ent *e,
+			       const char *val, size_t len);
+/* Same document rules as ln_xml_parse. Instead of building the tree,
+ * hand each mapped element text and attribute value to store. */
+int ln_xml_parse_rewrite(const char *str, size_t strLen, size_t offs,
+			 const struct ln_rw_tab *tab, ln_xml_store_fn store,
+			 void *cookie, size_t *parsed);
+#endif
 
 /* utility functions */
 int ln_combineData_Literal(void *const org, void *const add);
