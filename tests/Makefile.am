@@ -7,6 +7,7 @@ TESTS_TURBO_SHELLS = \
 	field_name_value_whitespace_turbo.sh \
 	field_name_value_unescape_turbo.sh \
 	field_json_turbo.sh \
+	field_json_repeat_scalars_turbo.sh \
 	field_json_turbo_depth.sh \
 	field_json_turbo_fieldcap.sh \
 	field_turbo_long_name.sh \

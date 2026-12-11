@@ -4226,8 +4226,9 @@ vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
 /*
  * Length-bounded reparse of a RAW_JSON span. write_field_value emits the
  * same span verbatim; a named repeat has to reify it as a json_object.
- * Fall back to the raw string if the span is not valid JSON, so the field
- * is never silently dropped to null.
+ * A span holding JSON null gives NULL, the null value. Any other span that
+ * is not valid JSON falls back to the raw string, so the field is never
+ * silently dropped to null.
  */
 static json_object *
 vm_parse_raw_json(const char *s, uint32_t slen)
@@ -4240,6 +4241,19 @@ vm_parse_raw_json(const char *s, uint32_t slen)
 	jtok = json_tokener_new();
 	if (jtok != NULL) {
 		jval = json_tokener_parse_ex(jtok, s, (int)slen);
+		/* A bare number, true, false or null has no closing delimiter,
+		 * so the tokener waits for more input. Feeding the terminating
+		 * NUL ends the value; a JSON null then comes back as NULL with
+		 * success, which is what vm_field_json returns for a null. */
+		if (jval == NULL
+		    && fjson_tokener_get_error(jtok) == fjson_tokener_continue) {
+			jval = json_tokener_parse_ex(jtok, "", 1);
+			if (jval == NULL
+			    && fjson_tokener_get_error(jtok) == fjson_tokener_success) {
+				json_tokener_free(jtok);
+				return NULL;
+			}
+		}
 		json_tokener_free(jtok);
 	}
 	if (jval != NULL)
