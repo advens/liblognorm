@@ -494,12 +494,6 @@ turbo_scan_rfc3164(const unsigned char *p, size_t orglen, size_t *parsed,
 
 	if (len > 0 && *p == ':') { ++p; --len; }        /* tolerated extra colon */
 
-	{
-		struct tm tm;
-		const time_t now = time(NULL);
-		gmtime_r(&now, &tm);
-		d->year = tm.tm_year + 1900;                 /* RFC3164 carries no year */
-	}
 	*parsed = orglen - len;
 	return 0;
 }
@@ -573,8 +567,29 @@ ln_turbo_date2unix(const int kind, const char *const str, const size_t strLen,
 	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, parsed, &d)
 	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, parsed, &d);
 	if (r != 0) return -1;
+	if (kind != 1) {
+		struct tm tm;
+		const time_t now = time(NULL);
+
+		gmtime_r(&now, &tm);
+		d.year = tm.tm_year + 1900;                  /* RFC3164 carries no year */
+	}
 	*ts = turbo_date_to_unix(&d, ms);
 	return 0;
+}
+
+/* Length of the date-rfc3164 (kind 0) or date-rfc5424 (kind 1) at str, by
+ * the standard parser's grammar, ranges included. 0 if there is none. */
+static size_t
+turbo_date_span(const int kind, const char *const str, const size_t strLen)
+{
+	turbo_date_t d;
+	size_t parsed = 0;
+	const int r = (kind == 1)
+	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, &parsed, &d)
+	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, &parsed, &d);
+
+	return r == 0 ? parsed : 0;
 }
 
 /*============================================================================
@@ -3487,11 +3502,22 @@ vm_exec_instr(ln_vm_t *vm)
 			return 1;
 		}
 
-		if (inst->aux == 1) {
+		if (inst->aux == LN_DATE_AUX_ISO) {
 			if (ln_simd_iso_date(vm->ip, remaining, &span) != LN_SIMD_OK)
 				return -1;
 			vm_add_string_field(vm, name, span.start, span.len);
 			vm->ip += span.consumed;
+			vm->pc++;
+			return 1;
+		}
+		if (inst->aux == LN_DATE_AUX_RFC3164 || inst->aux == LN_DATE_AUX_RFC5424) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    vm->ip, remaining);
+
+			if (dlen == 0)
+				return -1;
+			vm_add_string_field(vm, name, vm->ip, dlen);
+			vm->ip += dlen;
 			vm->pc++;
 			return 1;
 		}
@@ -5174,7 +5200,23 @@ ln_vm_continue(ln_vm_t *vm)
 			pc++;
 			DISPATCH();
 		}
-		if (UNLIKELY(inst->aux == 1)) {
+		if (LIKELY(inst->aux == LN_DATE_AUX_RFC3164
+			   || inst->aux == LN_DATE_AUX_RFC5424)) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    ip, REMAINING());
+
+			if (UNLIKELY(dlen == 0)) {
+				WRITEBACK();
+				BACKTRACK();
+			}
+			vm->ip = ip;
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    ip, dlen);
+			ip += dlen;
+			pc++;
+			DISPATCH();
+		}
+		if (UNLIKELY(inst->aux == LN_DATE_AUX_ISO)) {
 			if (UNLIKELY(ln_simd_iso_date(ip, REMAINING(), &span) != LN_SIMD_OK)) {
 				WRITEBACK();
 				BACKTRACK();
