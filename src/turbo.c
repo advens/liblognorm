@@ -1032,10 +1032,16 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 		comp->turbo->code[pc].flags |= LN_INSTR_F_DATE_FMT;
 		comp->turbo->code[pc].aux = (uint16_t)((fmt & 0xff) | (kind << 8));
 	}
-	/* Bare YYYY-MM-DD. ln_simd_timestamp wants an RFC5424/3164 clock. */
-	if (op == OP_FIELD_DATE && prs->prsid == PRSID_ISODATE
-	    && !(comp->turbo->code[pc].flags & LN_INSTR_F_DATE_FMT))
-		comp->turbo->code[pc].aux = 1;
+	/* Stored as text: each date parser keeps its own grammar. */
+	if (op == OP_FIELD_DATE
+	    && !(comp->turbo->code[pc].flags & LN_INSTR_F_DATE_FMT)) {
+		if (prs->prsid == PRSID_ISODATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_ISO;
+		else if (prs->prsid == PRSID_RFC3164DATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_RFC3164;
+		else if (prs->prsid == PRSID_RFC5424DATE)
+			comp->turbo->code[pc].aux = LN_DATE_AUX_RFC5424;
+	}
 
 	return 0;
 }
