@@ -2342,11 +2342,11 @@ static inline int
 parse_op_quoted(const char *buf, size_t len, size_t *start,
 				size_t *out_len, size_t *consumed, unsigned mode)
 {
-	/* mode 0: op-quoted, no escape. 1: op-quoted, backslash escape.
-	 * 2: quoted-string, quotes required, no escape. Walker quoted
-	 * strings use only '"' ; a leading "'" is an unquoted word. */
+	/* mode 0: op-quoted, no escape. 2: quoted-string, quotes required.
+	 * op-quoted with escape is vm_op_quoted_esc().
+	 * Walker quoted strings use only '"' ; a leading "'" is an unquoted
+	 * word. */
 	const int require_quote = (mode == 2);
-	const int escape = (mode == 1);
 
 	if (len == 0) return -1;
 	if (require_quote && len < 2) return -1;
@@ -2361,25 +2361,6 @@ parse_op_quoted(const char *buf, size_t len, size_t *start,
 		return 0;
 	}
 
-	if (escape) {
-		size_t i = 1;
-		int odd_bs = 0;
-
-		while (i < len && (buf[i] != '"' || odd_bs)) {
-			if (buf[i] == '\\')
-				odd_bs = !odd_bs;
-			else
-				odd_bs = 0;
-			i++;
-		}
-		if (i >= len || buf[i] != '"')
-			return -1;
-		*start = 1;
-		*out_len = i - 1;
-		*consumed = i + 1;
-		return 0;
-	}
-
 	{
 		size_t off = ln_simd_find_char(buf + 1, len - 1, '"');
 
@@ -2390,6 +2371,138 @@ parse_op_quoted(const char *buf, size_t len, size_t *start,
 		*consumed = off + 2;
 		return 0;
 	}
+}
+
+/* First '"' or '\\' in p[0..n), or n. */
+static inline size_t
+find_quote_or_bs(const char *p, size_t n)
+{
+	size_t i = 0;
+
+#if defined(LN_SIMD_NEON)
+	const uint8x16_t q = vdupq_n_u8('"');
+	const uint8x16_t b = vdupq_n_u8('\\');
+
+	while (i + 16 <= n) {
+		const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+		const uint8x16_t m = vorrq_u8(vceqq_u8(v, q), vceqq_u8(v, b));
+		const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+			vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+
+		if (bits != 0)
+			return i + ((size_t)__builtin_ctzll(bits) >> 2);
+		i += 16;
+	}
+#elif defined(LN_SIMD_SSE42)
+	const __m128i q = _mm_set1_epi8('"');
+	const __m128i b = _mm_set1_epi8('\\');
+
+	while (i + 16 <= n) {
+		const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+		const unsigned m = (unsigned)_mm_movemask_epi8(_mm_or_si128(
+			_mm_cmpeq_epi8(v, q), _mm_cmpeq_epi8(v, b)));
+
+		if (m != 0)
+			return i + (size_t)__builtin_ctz(m);
+		i += 16;
+	}
+#endif
+	while (i < n && p[i] != '"' && p[i] != '\\')
+		i++;
+	return i;
+}
+
+/*
+ * op-quoted-string with escape: the value ends at the first '"' after an
+ * even run of backslashes, and \\ and \" lose their backslash, as in the
+ * standard parser. Without a backslash the value is the input span, found
+ * 16 bytes at a time. From the first backslash on, one scalar pass scans
+ * and unescapes into a stack buffer while the value fits the result's
+ * inline buffer (the store copies it); a longer value is unescaped into
+ * the arena. Stores the field; returns the bytes consumed, or 0 when the
+ * field does not match.
+ */
+static __attribute__((noinline)) size_t
+vm_op_quoted_esc(ln_vm_t *vm, const char *name, const char *p, size_t n)
+{
+	char tmp[LN_FAST_INLINE_SIZE];
+	size_t i, o, end, j;
+	char *d;
+
+	if (n == 0)
+		return 0;
+	if (p[0] != '"') {
+		if (parse_word(p, n, &end) != 0)
+			return 0;
+		vm_add_string_field(vm, name, p, end);
+		return end;
+	}
+	i = 1 + find_quote_or_bs(p + 1, n - 1);
+	if (i >= n)
+		return 0;
+	if (p[i] == '"') {
+		vm_add_string_field(vm, name, p + 1, i - 1);
+		return i + 1;
+	}
+	/* p[i] is the first backslash. */
+	o = i - 1;
+	if (o < sizeof(tmp)) {
+		memcpy(tmp, p + 1, o);
+		while (i < n && o < sizeof(tmp) - 1) {
+			const char c = p[i];
+
+			if (c == '"') {
+				tmp[o] = '\0';
+				vm_add_string_field(vm, name, tmp, strnlen(tmp, o));
+				return i + 1;
+			}
+			if (c == '\\' && i + 1 < n
+			    && (p[i + 1] == '\\' || p[i + 1] == '"')) {
+				tmp[o++] = p[i + 1];
+				i += 2;
+			} else {
+				tmp[o++] = c;
+				i++;
+			}
+		}
+		if (i >= n)
+			return 0;
+	}
+	/* Longer value: find the end from i, which is on a token boundary,
+	 * then unescape the whole value into the arena. */
+	for (;;) {
+		size_t k;
+
+		i += find_quote_or_bs(p + i, n - i);
+		if (i >= n)
+			return 0;
+		if (p[i] == '"')
+			break;
+		for (k = i; k < n && p[k] == '\\'; k++)
+			;
+		i = (((k - i) & 1) && k < n && p[k] == '"') ? k + 1 : k;
+	}
+	end = i;
+	d = (char *)ln_arena_alloc(vm->arena, end);
+	if (d == NULL)
+		return 0;
+	/* Copy the runs between backslashes whole. */
+	for (j = 1, o = 0; j < end; ) {
+		const char *bs = memchr(p + j, '\\', end - j);
+		const size_t sl = bs != NULL ? (size_t)(bs - (p + j)) : end - j;
+
+		memcpy(d + o, p + j, sl);
+		o += sl;
+		j += sl;
+		if (j >= end)
+			break;
+		if (p[j + 1] == '\\' || p[j + 1] == '"')
+			j++;
+		d[o++] = p[j++];
+	}
+	d[o] = '\0';
+	vm_add_string_field(vm, name, d, strnlen(d, o));
+	return end + 1;
 }
 
 /*
@@ -4233,6 +4346,14 @@ vm_exec_instr(ln_vm_t *vm)
 		const char *name = turbo_iname(vm, inst, inst->data.str);
 		size_t start, len, consumed;
 
+		if (inst->aux == 1) {
+			consumed = vm_op_quoted_esc(vm, name, vm->ip, remaining);
+			if (consumed == 0)
+				return -1;
+			vm->ip += consumed;
+			vm->pc++;
+			return 1;
+		}
 		if (parse_op_quoted(vm->ip, remaining, &start, &len, &consumed,
 				    inst->aux) != 0) return -1;
 
@@ -5552,6 +5673,18 @@ ln_vm_continue(ln_vm_t *vm)
 	CASE(field_quoted) {
 		const ln_instr_t *inst = INST();
 		size_t start, len, consumed;
+		if (UNLIKELY(inst->aux == 1)) {
+			vm->ip = ip;
+			consumed = vm_op_quoted_esc(vm, turbo_iname(vm, inst, inst->data.str),
+						    ip, REMAINING());
+			if (consumed == 0) {
+				WRITEBACK();
+				BACKTRACK();
+			}
+			ip += consumed;
+			pc++;
+			DISPATCH();
+		}
 		if (UNLIKELY(parse_op_quoted(ip, REMAINING(), &start, &len, &consumed,
 					     inst->aux) != 0)) {
 			WRITEBACK();
