@@ -29,6 +29,8 @@ liblognorm_la_SOURCES = \
 	annot.h \
 	rewrite.c \
 	rewrite.h \
+	transform.c \
+	transform.h \
 	samp.c \
 	samp.h \
 	lognorm.c \

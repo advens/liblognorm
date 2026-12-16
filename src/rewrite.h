@@ -28,7 +28,7 @@ struct ln_rw_ent {
 	uint16_t slen;
 	const char *dst;
 	uint16_t dlen;
-	uint8_t lower;		/**< ASCII-lowercase a string value */
+	uint8_t xf;		/**< LN_XF_* transforms of a string value */
 };
 
 struct ln_rw_tab {
@@ -43,7 +43,7 @@ ln_rewriteSet *ln_newRewriteSet(ln_ctx ctx);
 void ln_deleteRewriteSet(ln_rewriteSet *rs);
 
 /**
- * Parse one "rewrite=<tag>:<src>=<dst>[|lower]" line.
+ * Parse one "rewrite=<tag>:<src>=<dst>[|transform...]" line.
  * offs is the first byte after "rewrite=".
  * @returns 0 on success, -1 on a malformed line.
  */
@@ -59,6 +59,13 @@ int ln_rewrite_bind(ln_ctx ctx);
 
 const struct ln_rw_tab *ln_rewrite_tabs(ln_ctx ctx, uint32_t *n);
 const struct ln_rw_tab *ln_rewrite_tab(ln_ctx ctx, unsigned id);
+/**
+ * New JSON string for val/len after the LN_XF_* transforms in xf, or
+ * val unchanged when xf is 0 or the value does not decode.
+ * @returns NULL on allocation failure.
+ */
+struct json_object *ln_xf_new_string(unsigned xf, const char *val, size_t len);
+
 const struct ln_rw_ent *ln_rw_lookup(const struct ln_rw_tab *t,
 				    const char *s, size_t n);
 

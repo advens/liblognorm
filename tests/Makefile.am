@@ -14,6 +14,7 @@ TESTS_TURBO_SHELLS = \
 	field_turbo_data_keys.sh \
 	field_turbo_types.sh \
 	field_cef_rewrite.sh \
+	rewrite_transform.sh \
 	field_turbo_date_grammar.sh \
 	field_turbo_backtrack.sh \
 	rule_double_binding.sh \

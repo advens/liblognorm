@@ -12,6 +12,7 @@
  */
 #include "config.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -21,13 +22,14 @@
 #include "internal.h"
 #include "pdag.h"
 #include "rewrite.h"
+#include "transform.h"
 
 
 struct ln_rw_op {
 	struct ln_rw_op *next;
 	es_str_t *src;
 	es_str_t *dst;
-	int lower;
+	uint8_t xf;
 };
 
 struct ln_rw_rule {
@@ -226,7 +228,7 @@ struct rw_line {
 	size_t tag_b, tag_n;
 	size_t src_b, src_n;
 	size_t dst_b, dst_n;
-	int lower;
+	uint8_t xf;
 };
 
 static size_t
@@ -248,15 +250,16 @@ skip_name(const char *buf, size_t len, size_t i)
 /*
  * Split one rewrite= line. i is the first byte after "rewrite=".
  *
- *   [space] tag ':' [space] src [space] '=' [space] dst [space] ['|' lower]
+ *   [space] tag ':' [space] src [space] '=' [space] dst [space] *('|' transform)
  *   [space] ['#' comment]
  *
  * tag is any run of bytes rule= accepts in a tag (anything but ',' and
  * ':') except whitespace, so every single-word rule tag can carry
  * rewrite= lines. src and dst are letters, digits,
  * '_', '.', '@' or '-'. Both are required and at most 511 bytes, the
- * longest path the walker builds. |lower is
- * the only modifier. Anything else after the destination is rejected.
+ * longest path the walker builds. A transform is lower, mime, qp or
+ * base64 (see transform.h); at most one decoder, applied before lower.
+ * Anything else after the destination is rejected.
  *
  * Returns 1 and fills *line for a mapping, -1 after reporting a malformed
  * line. A line without a mapping is malformed: a rule tag may start with
@@ -298,16 +301,17 @@ rw_parse_line(ln_ctx ctx, const char *buf, size_t len, size_t i,
 	}
 
 	i = skip_space(buf, len, i);
-	if (i < len && buf[i] == '|') {
-		const size_t m = i + 1;
+	while (i < len && buf[i] == '|') {
+		const size_t m = skip_space(buf, len, i + 1);
+		const char *err = NULL;
 
-		for (i = m; i < len && isalpha((unsigned char)buf[i]); i++)
+		for (i = m; i < len && isalnum((unsigned char)buf[i]); i++)
 			;
-		if (i - m != 5 || strncasecmp(buf + m, "lower", 5) != 0) {
-			ln_errprintf(ctx, 0, "rewrite: unknown modifier (only |lower)");
+		if (ln_xf_add(&line->xf, buf + m, i - m, &err) != 0) {
+			ln_errprintf(ctx, 0, "rewrite: %s: '%.*s'", err,
+				    (int)(i - m), buf + m);
 			return -1;
 		}
-		line->lower = 1;
 		i = skip_space(buf, len, i);
 	}
 	if (i < len && buf[i] != '#') {
@@ -361,7 +365,7 @@ rw_add_op(ln_ctx ctx, const char *buf, const struct rw_line *line)
 		if (!es_eq_cstr(old->src, buf + line->src_b, line->src_n))
 			continue;
 		if (es_eq_cstr(old->dst, buf + line->dst_b, line->dst_n)
-		    && old->lower == line->lower)
+		    && old->xf == line->xf)
 			return 0;
 		ln_errprintf(ctx, 0, "rewrite: '%.*s' mapped twice for one tag",
 			    (int)line->src_n, buf + line->src_b);
@@ -383,7 +387,7 @@ rw_add_op(ln_ctx ctx, const char *buf, const struct rw_line *line)
 	}
 	op->src = src;
 	op->dst = dst;
-	op->lower = line->lower;
+	op->xf = line->xf;
 	if (rule->tail == NULL)
 		rule->head = op;
 	else
@@ -476,7 +480,7 @@ append_ent(struct ln_rw_tab *t, struct ln_rw_op *op, char **blob, size_t *used,
 	prev = src_present(t, src_c, sl);
 	if (prev != NULL) {
 		if (prev->dlen == dl && memcmp(prev->dst, dst_c, dl) == 0
-		    && prev->lower == op->lower)
+		    && prev->xf == op->xf)
 			return 0;
 		return -2;
 	}
@@ -523,7 +527,7 @@ append_ent(struct ln_rw_tab *t, struct ln_rw_op *op, char **blob, size_t *used,
 	memcpy(buf + *used, dst_c, dl + 1);
 	t->ents[t->n].dst = buf + *used;
 	t->ents[t->n].dlen = (uint16_t)dl;
-	t->ents[t->n].lower = op->lower ? 1 : 0;
+	t->ents[t->n].xf = op->xf;
 	*used += dl + 1;
 	t->n++;
 	return 0;
@@ -760,43 +764,64 @@ ln_rewrite_bind(ln_ctx ctx)
 	return 0;
 }
 
-static void
-ascii_lower(char *s, int n)
+struct json_object *
+ln_xf_new_string(const unsigned xf, const char *const val, const size_t len)
 {
-	int i;
+	struct json_object *json;
+	size_t cap, n;
+	char *buf;
 
-	for (i = 0; i < n; i++) {
-		if (s[i] >= 'A' && s[i] <= 'Z')
-			s[i] = (char)(s[i] + 32);
+	if (len > INT_MAX)
+		return NULL;
+	if (xf == LN_XF_LOWER) {
+		size_t i = 0;
+
+		while (i < len && !(val[i] >= 'A' && val[i] <= 'Z'))
+			i++;
+		if (i == len)
+			return json_object_new_string_len(val, (int)len);
+		if ((buf = malloc(len)) == NULL)
+			return NULL;
+		memcpy(buf, val, len);
+		for (; i < len; i++) {
+			if (buf[i] >= 'A' && buf[i] <= 'Z')
+				buf[i] = (char)(buf[i] + 32);
+		}
+		json = json_object_new_string_len(buf, (int)len);
+		free(buf);
+		return json;
 	}
+	cap = xf ? ln_xf_bound(xf, len) : 0;
+	if (cap == 0)
+		return json_object_new_string_len(val, (int)len);
+	if ((buf = malloc(cap)) == NULL)
+		return NULL;
+	if (ln_xf_apply(xf, val, len, buf, cap, &n))
+		json = json_object_new_string_len(buf, (int)n);
+	else
+		json = json_object_new_string_len(val, (int)len);
+	free(buf);
+	return json;
 }
 
 /* outer is the event object the staged leaves will join; with fail_dup a
  * key already there is a duplicate as well. */
 static int
 put_leaf(struct json_object *dst, struct json_object *outer, const char *key,
-	struct json_object *val, int lower, int fail_dup)
+	struct json_object *val, unsigned xf, int fail_dup)
 {
 	struct json_object *stored = val;
 
 	if (fail_dup && (json_object_object_get_ex(dst, key, NULL)
 			 || json_object_object_get_ex(outer, key, NULL)))
 		return -1;
-	if (lower && json_object_is_type(val, json_type_string)) {
-		int n = json_object_get_string_len(val);
+	if (xf && json_object_is_type(val, json_type_string)) {
 		const char *s = json_object_get_string(val);
-		char *buf;
 
 		if (s == NULL)
 			return -1;
-		buf = malloc((size_t)n + 1);
-		if (buf == NULL)
-			return -1;
-		memcpy(buf, s, (size_t)n);
-		buf[n] = '\0';
-		ascii_lower(buf, n);
-		stored = json_object_new_string_len(buf, n);
-		free(buf);
+		stored = ln_xf_new_string(xf, s,
+					  (size_t)json_object_get_string_len(val));
 		if (stored == NULL)
 			return -1;
 	} else {
@@ -823,7 +848,7 @@ merge_obj(struct json_object *dst, struct json_object *outer,
 		e = ln_rw_lookup(tab, path, plen);
 		if (e == NULL)
 			return 0;
-		return put_leaf(dst, outer, e->dst, src, e->lower, fail_dup);
+		return put_leaf(dst, outer, e->dst, src, e->xf, fail_dup);
 	}
 	while (!json_object_iter_equal(&it, &end)) {
 		const char *key = json_object_iter_peek_name(&it);
@@ -849,7 +874,7 @@ merge_obj(struct json_object *dst, struct json_object *outer,
 		else {
 			e = ln_rw_lookup(tab, path, plen);
 			if (e != NULL)
-				rc = put_leaf(dst, outer, e->dst, val, e->lower, fail_dup);
+				rc = put_leaf(dst, outer, e->dst, val, e->xf, fail_dup);
 		}
 		if (rc != 0)
 			return -1;
