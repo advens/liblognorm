@@ -2505,106 +2505,96 @@ done:
 }
 
 
-/* skip past the IPv6 address block, parse pointer is set to
- * first char after the block. Returns an error if already at end
- * of string.
- * @param[in] npb->str parse buffer
- * @param[in/out] offs offset into buffer, updated if successful
- * @return 0 if OK, 1 otherwise
- */
-static int
-skipIPv6AddrBlock(npb_t *const npb,
-	size_t *const __restrict__ offs)
-{
-	int j;
-	if(*offs == npb->strLen)
-		return 1;
-
-	for(j = 0 ; j < 4  && *offs+j < npb->strLen && isxdigit(npb->str[*offs+j]) ; ++j)
-		/*just skip*/ ;
-
-	*offs += j;
-	return 0;
-}
+/* hex digits, one table load per byte: no locale lookup and no
+ * branch per digit class */
+static const unsigned char ipv6HexDigit[256] = {
+	['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
+	['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
+	['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1,
+	['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1,
+};
+#define isHexDigit(c) (ipv6HexDigit[(unsigned char)(c)])
 
 /**
- * Parser for IPv6 addresses.
- * Bases on RFC4291 Section 2.2. The address must be followed
- * by whitespace or end-of-string, else it is not considered
- * a valid address. This prevents false positives.
+ * Parser for IPv6 addresses (RFC 4291, section 2.2).
+ *
+ * An address is eight groups of one to four hex digits, or fewer
+ * groups with exactly one "::", optionally ending in a dotted IPv4
+ * address that stands for the last two groups. Parsing stops at the
+ * first character that cannot continue the address. A partial form
+ * such as "dead", "cafe:1" or the "d" of "dsthost" is not an address.
  */
 PARSER_Parse(IPv6)
-	const char *c;
+	const char *const c = npb->str;
+	const size_t len = npb->strLen;
 	size_t i;
-	size_t beginBlock; /* last block begin in case we need IPv4 parsing */
-	int hasIPv4 = 0;
-	int nBlocks = 0; /* how many blocks did we already have? */
-	int bHad0Abbrev = 0; /* :: already used? */
+	int groups = 0;
+	int abbrev = 0;
 
 	assert(npb->str != NULL);
 	assert(offs != NULL);
 	assert(parsed != NULL);
 	i = *offs;
-	if(i + 2 > npb->strLen) {
-		/* IPv6 addr requires at least 2 characters ("::") */
+	if(i + 2 > len)
 		goto done;
+
+	if(c[i] == ':') {
+		if(c[i+1] != ':')
+			goto done;
+		abbrev = 1;
+		i += 2;
+		if(i == len || !isHexDigit(c[i]))
+			goto chk_ok;
 	}
-	c = npb->str;
 
-	/* check that first block is non-empty */
-	if(! ( isxdigit(c[i]) || (c[i] == ':' && c[i+1] == ':') ) )
-		goto done;
+	for(;;) {
+		const size_t grp = i;
+		const size_t lim = (len - i < 4) ? len : i + 4;
 
-	/* try for all potential blocks plus one more (so we see errors!) */
-	for(int j = 0 ; j < 9 ; ++j) {
-		beginBlock = i;
-		if(skipIPv6AddrBlock(npb, &i) != 0) goto done;
-		nBlocks++;
-		if(i == npb->strLen) goto chk_ok;
-		/* no more valid chars, check address */
-		if(c[i] != ':' && c[i] != '.') goto chk_ok;
-		if(c[i] == '.'){ /* IPv4 processing! */
-			hasIPv4 = 1;
+		while(i < lim && isHexDigit(c[i]))
+			++i;
+		if(i == grp)
+			goto done; /* empty group, or ':' left dangling */
+		if(i == len) {
+			++groups;
 			break;
 		}
-		/* maximum blocks consumed and not ipv4, check if valid */
-		if (nBlocks == 8) goto chk_ok;
-		if(c[i] != ':') goto done;
-		i++; /* "eat" ':' */
-		if(i == npb->strLen) goto chk_ok;
-		/* check for :: */
-		if(bHad0Abbrev) {
-			if(c[i] == ':') goto done;
-		} else {
-			if(c[i] == ':') {
-				bHad0Abbrev = 1;
+		if(c[i] == ':') {
+			if(++groups == 8)
+				break;
+			if(i + 1 < len && c[i+1] == ':') {
+				if(abbrev)
+					goto done;
+				abbrev = 1;
+				i += 2;
+				if(i == len || !isHexDigit(c[i]))
+					break;
+			} else {
 				++i;
-				if(i == npb->strLen) goto chk_ok;
 			}
+			continue;
 		}
+		if(c[i] == '.') {
+			size_t v4len;
+			if(groups + 2 > (abbrev ? 7 : 8))
+				goto done;
+			i = grp;
+			if(ln_v2_parseIPv4(npb, &i, NULL, parser_name, &v4len, NULL) != 0)
+				goto done;
+			i += v4len;
+			groups += 2;
+			break;
+		}
+		if(isHexDigit(c[i]))
+			goto done; /* five digits */
+		++groups;
+		break;
 	}
 
-	if(hasIPv4) {
-		size_t ipv4_parsed;
-		--nBlocks;
-		/* prevent pure IPv4 address to be recognized */
-		if(beginBlock == *offs) goto done;
-		i = beginBlock;
-		if(ln_v2_parseIPv4(npb, &i, NULL, parser_name, &ipv4_parsed, NULL) != 0)
-			goto done;
-		i += ipv4_parsed;
-	}
+chk_ok:
+	if(abbrev ? groups > 7 : groups != 8)
+		goto done;
 
-chk_ok:	/* we are finished parsing, check if things are ok */
-	if(nBlocks > 8) goto done;
-	if(bHad0Abbrev && nBlocks >= 8) goto done;
-	/* now check if trailing block is missing. Note that i is already
-	 * on next character, so we need to go two back. Two are always
-	 * present, else we would not reach this code here.
-	 */
-	if(c[i-1] == ':' && c[i-2] != ':') goto done;
-
-	/* if we reach this point, we found a valid IP address */
 	*parsed = i - *offs;
 	if(value != NULL) {
 		*value = json_object_new_string_len(npb->str+(*offs), *parsed);

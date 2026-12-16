@@ -72,6 +72,7 @@ TESTS_SHELLSCRIPTS = \
 	usrdef_twotypes.sh \
 	usrdef_actual1.sh \
 	usrdef_ipaddr.sh \
+	usrdef_ip_or_host.sh \
 	usrdef_ipaddr_dotdot.sh \
 	usrdef_ipaddr_dotdot2.sh \
 	usrdef_ipaddr_dotdot3.sh \
