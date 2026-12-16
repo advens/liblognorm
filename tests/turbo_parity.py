@@ -82,6 +82,12 @@ CASES = [
     ("float-fmt",             '%{"name":"f","type":"float","format":"number"}% z', "3.14159 z"),
     ("float",                 "%f:float% z",                "3.14 z"),
     ("hexnumber",             "%f:hexnumber% z",            "0xff z"),
+    # Only a lower-case 0x prefix is a hexnumber, and the value must be
+    # followed by whitespace.
+    ("hexnumber-upper-x",     "%f:hexnumber%%r:rest%",      "0X1F z"),
+    ("hexnumber-no-digit",    "%f:hexnumber%%r:rest%",      "0x z"),
+    ("hexnumber-eos",         "%f:hexnumber%",              "0x1f"),
+    ("hexnumber-glued",       "%f:hexnumber%%r:rest%",      "0x1fz"),
     ("char-to",               "%f:char-to:,%,z",            "abc,z"),
     ("char-sep",              "%f:char-sep:,%,z",           "abc,z"),
     # Empty extra: walker has no terminator, so the field is the rest,
@@ -108,6 +114,19 @@ CASES = [
     # hostname alternative match.
     ("ipv6-one-nibble",       "%f:ipv6%%r:rest%",           "client.example.test"),
     ("ipv6-one-nibble-eos",   "%f:ipv6%",                   "c"),
+    # The standard parser refuses a dotted tail that is not a full IPv4
+    # address. TurboVM runs the same scan.
+    ("ipv6-short-dotted",     "%f:ipv6%%r:rest%",           "12.3.4 z"),
+    ("ipv6-mapped-short",     "%f:ipv6% z",                 "::ffff:1.2.3 z"),
+    ("ipv6-eight-blocks",     "%f:ipv6% z",                 "1:2:3:4:5:6:7:8 z"),
+    ("ipv6-nine-blocks",      "%f:ipv6%%r:rest%",           "1:2:3:4:5:6:7:8:9 z"),
+    ("ipv6-two-abbrev",       "%f:ipv6%%r:rest%",           "1::2::3 z"),
+    ("ipv6-trailing-colon",   "%f:ipv6%%r:rest%",           "1:2: z"),
+    ("ipv6-abbrev-full",      "%f:ipv6%%r:rest%",           "1::2:3:4:5:6:7:8 z"),
+    ("ipv6-trailing-abbrev",  "%f:ipv6% z",                 "fe80:: z"),
+    ("ipv6-zone",             "%f:ipv6%%r:rest%",           "fe80::1%eth0 z"),
+    ("ipv6-long-block",       "%f:ipv6%%r:rest%",           "12345::1 z"),
+    ("ipv6-v4-tail",          "%f:ipv6% z",                 "64:ff9b::192.0.2.33 z"),
     # Same address through the @ip custom type (ipv4 then ipv6), the shape
     # a later literal "]" needs.
     ("ip-custom-mapped-v4",   "[%source_ip:@ip%]",          "[::ffff:192.0.2.1]",
