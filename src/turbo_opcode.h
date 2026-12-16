@@ -246,6 +246,7 @@ _Static_assert(sizeof(ln_instr_t) == LN_INSTR_SIZE,
 									  FMT_MODE in its low byte and 0=rfc3164 /
 									  1=rfc5424 in its high byte. */
 #define LN_INSTR_F_REPEAT_PERMIT 0x40 /**< repeat: option.permitMismatchInParser */
+#define LN_INSTR_F_SKIPEMPTY 0x40  /**< OP_FIELD_JSON: json:skipempty */
 /* OP_FIELD_STRING: the value may take the inline path. Unquoted, it ends at
  * a space (or at a backslash when F_STR_BS). Quoted, it ends at the closing
  * quote, which must be followed by a space or the end; a backslash (with

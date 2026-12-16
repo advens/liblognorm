@@ -2605,6 +2605,44 @@ parse_json(const char *buf, size_t len, size_t *out_len)
  * the JSON serializer in turbo_json_impl.c share one ceiling. */
 #define LN_JSON_KEYBUF     512          /* dotted-path scratch (stack) */
 
+/*
+ * The pruned copy is the input with some ranges cut out. Kept text is not
+ * copied byte by byte: out[0..o) is final, and s[mark..) is kept text not
+ * copied yet. A cut flushes s[mark..from) and moves mark past the range.
+ * vout(p) is where input position p (p >= mark) lands in the output, which
+ * lets a cut also take back text already flushed, as when a container turns
+ * out to be empty after its members were cut.
+ */
+struct prune_st {
+	char *out;		/* allocated at the first cut */
+	size_t o;
+	size_t mark;
+	ln_vm_t *vm;
+	size_t cap;
+	int oom;
+};
+
+static inline size_t
+prune_vout(const struct prune_st *st, size_t p)
+{
+	return st->o + (p - st->mark);
+}
+
+/* Drop output from virtual offset vo on, and input up to position to. */
+static void
+prune_cut(const char *s, struct prune_st *st, size_t vo, size_t to)
+{
+	if (st->out == NULL && !st->oom) {
+		st->out = (char *)ln_arena_alloc(st->vm->arena, st->cap);
+		if (st->out == NULL)
+			st->oom = 1;
+	}
+	if (vo > st->o && st->out != NULL)
+		memcpy(st->out + st->o, s + st->mark, vo - st->o);
+	st->o = vo;
+	st->mark = to;
+}
+
 /* Maximum object/array nesting accepted in a JSON field value. Matches json-c's
  * JSON_TOKENER_DEFAULT_DEPTH so a %field:json% value is accepted or rejected at
  * the same nesting as the standard parser. */
@@ -2626,6 +2664,10 @@ typedef struct {
 	uint32_t      first_field;  /* n_fields when this inlined object started */
 	bool          supersedes;   /* last json_rewrite_slot appended over an
 	                             * earlier parser's field */
+	struct prune_st *prune;     /* validate-only: also cut empty values
+	                             * (json skipempty) */
+	bool          empty;        /* the value just parsed is empty for
+	                             * skipempty */
 } ln_json_ctx_t;
 
 /*
@@ -3247,10 +3289,14 @@ static int
 json_parse_object(ln_json_ctx_t *c, int depth)
 {
 	size_t saved_len = c->key_len;
+	struct prune_st *const pr = c->prune;
+	size_t vkept = 0;
+	int kept = 0;
 
 	json_skip_ws(c);
 	if (c->pos < c->len && c->buf[c->pos] == '}') {
 		c->pos++;
+		c->empty = true;
 		/* The walker stores an empty object as {}. skipempty is the only
 		 * way to drop it, and this path is not skipempty. A nested empty
 		 * array already emits its span (including []); objects did not. */
@@ -3259,11 +3305,18 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 		return 0;
 	}
 
+	/* skipempty: output offset just after the last kept member, or just
+	 * after the brace while none is kept. */
+	if (pr != NULL)
+		vkept = prune_vout(pr, c->pos);
 	for (;;) {
 		const char *kstr; size_t klen;
+		size_t vms = 0;
 
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
+		if (pr != NULL)
+			vms = prune_vout(pr, c->pos);
 		/* libfastjson accepts single-quoted keys; the walker uses that
 		 * tokener, so turbo must too or a following literal never sees
 		 * the remainder. */
@@ -3276,12 +3329,13 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 		 * overflow rather than silently dropping the segment, which would
 		 * mislabel this leaf under the parent/root key = silent corruption. */
 		c->key_len = saved_len;
-		if (klen >= LN_JSON_KEYBUF || saved_len + 1 + klen >= LN_JSON_KEYBUF) {
+		if (c->validate_only) {
+			/* The dotted key is unused: an over-long path is not a
+			 * reason to reject otherwise-valid JSON. */
+		} else if (klen >= LN_JSON_KEYBUF || saved_len + 1 + klen >= LN_JSON_KEYBUF) {
 			/* klen is input-derived: reject it alone first so the sum below
-			 * cannot wrap past the bound. In validate-only mode the dotted key
-			 * is unused, so an over-long path is not a reason to reject
-			 * otherwise-valid JSON; the key is simply not built. */
-			if (!c->validate_only) return -1;
+			 * cannot wrap past the bound. */
+			return -1;
 		} else {
 			const char *key = kstr;
 			size_t kn = klen;
@@ -3290,7 +3344,7 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 			 * unescapes it), so decode here too: one name for the dotted
 			 * path and for the rewrite lookup on both engines. Decoding
 			 * never grows the key, so the bound above still holds. */
-			if (!c->validate_only && memchr(kstr, '\\', klen) != NULL) {
+			if (memchr(kstr, '\\', klen) != NULL) {
 				key = json_unescape_arena(c->vm, kstr, klen, &kn);
 				if (key == NULL) return -1;
 				/* libfastjson keeps keys as C strings: a \u0000 ends it */
@@ -3309,10 +3363,28 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 
 		c->key_len = saved_len;                     /* pop member key */
 
+		if (pr != NULL && !c->empty) {
+			kept = 1;
+			vkept = prune_vout(pr, c->pos);
+		}
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
-		if (c->buf[c->pos] == ',') { c->pos++; continue; }
-		if (c->buf[c->pos] == '}') { c->pos++; return 0; }
+		if (c->buf[c->pos] == ',') {
+			c->pos++;
+			/* An empty member goes with the comma after it. */
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vms, c->pos);
+			continue;
+		}
+		if (c->buf[c->pos] == '}') {
+			/* An empty last member goes with the comma before it,
+			 * back to the end of the last kept member. */
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vkept, c->pos);
+			c->pos++;
+			c->empty = !kept;
+			return 0;
+		}
 		return -1;
 	}
 }
@@ -3326,26 +3398,38 @@ static int
 json_parse_array(ln_json_ctx_t *c, int depth)
 {
 	size_t saved_len = c->key_len;
+	struct prune_st *const pr = c->prune;
+	size_t vkept = 0;
+	int kept = 0;
 	int idx = 0;
 
 	json_skip_ws(c);
-	if (c->pos < c->len && c->buf[c->pos] == ']') { c->pos++; return 0; }
+	if (c->pos < c->len && c->buf[c->pos] == ']') {
+		c->pos++;
+		c->empty = true;
+		return 0;
+	}
 
+	if (pr != NULL)
+		vkept = prune_vout(pr, c->pos);
 	for (;;) {
-		char ib[24];
-		int n;
+		size_t vms = 0;
 
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
+		if (pr != NULL)
+			vms = prune_vout(pr, c->pos);
 
 		/* index-suffix key for scalar elements; fail (backtrack the line)
-		 * on overflow rather than silently mislabelling the element. */
+		 * on overflow rather than silently mislabelling the element.
+		 * validate-only leaves the dotted key unused. */
 		c->key_len = saved_len;
-		n = snprintf(ib, sizeof(ib), ".%d", idx);
-		if (n <= 0 || saved_len + (size_t)n >= LN_JSON_KEYBUF) {
-			/* validate-only: dotted key unused, over-long path is not fatal */
-			if (!c->validate_only) return -1;
-		} else {
+		if (!c->validate_only) {
+			char ib[24];
+			const int n = snprintf(ib, sizeof(ib), ".%d", idx);
+
+			if (n <= 0 || saved_len + (size_t)n >= LN_JSON_KEYBUF)
+				return -1;
 			memcpy(c->key + c->key_len, ib, (size_t)n);
 			c->key_len += (size_t)n;
 		}
@@ -3353,10 +3437,26 @@ json_parse_array(ln_json_ctx_t *c, int depth)
 		if (json_parse_value(c, depth + 1) != 0) return -1;
 		c->key_len = saved_len;
 
+		if (pr != NULL && !c->empty) {
+			kept = 1;
+			vkept = prune_vout(pr, c->pos);
+		}
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
-		if (c->buf[c->pos] == ',') { c->pos++; idx++; continue; }
-		if (c->buf[c->pos] == ']') { c->pos++; return 0; }
+		if (c->buf[c->pos] == ',') {
+			c->pos++;
+			idx++;
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vms, c->pos);
+			continue;
+		}
+		if (c->buf[c->pos] == ']') {
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vkept, c->pos);
+			c->pos++;
+			c->empty = !kept;
+			return 0;
+		}
 		return -1;
 	}
 }
@@ -3407,6 +3507,7 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		c->pos++;
 		if (json_scan_string(c, &s, &sl, quote) != 0) return -1;
 		json_emit_string(c, s, sl);
+		c->empty = sl == 0;
 		return 0;
 	}
 	case 't':
@@ -3416,7 +3517,8 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 1] | 32) == 'r'
 		    && (c->buf[c->pos + 2] | 32) == 'u'
 		    && (c->buf[c->pos + 3] | 32) == 'e') {
-			json_emit_bool(c, true); c->pos += 4; return 0;
+			json_emit_bool(c, true); c->empty = false;
+			c->pos += 4; return 0;
 		}
 		return -1;
 	case 'f':
@@ -3426,7 +3528,8 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 2] | 32) == 'l'
 		    && (c->buf[c->pos + 3] | 32) == 's'
 		    && (c->buf[c->pos + 4] | 32) == 'e') {
-			json_emit_bool(c, false); c->pos += 5; return 0;
+			json_emit_bool(c, false); c->empty = false;
+			c->pos += 5; return 0;
 		}
 		return -1;
 	case 'n':
@@ -3436,12 +3539,62 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 2] | 32) == 'l'
 		    && (c->buf[c->pos + 3] | 32) == 'l') {
 			json_emit_null(c);
+			/* null is a NULL object in the standard parser, which
+			 * skipempty drops like an empty string. */
+			c->empty = true;
 			c->pos += 4; return 0;
 		}
 		return -1;
 	default:
+		c->empty = false;
 		return json_parse_number(c);     /* number or invalid */
 	}
+}
+
+/*
+ * json skipempty: validate the value at c->pos and, in the same walk, cut
+ * its nulls and empty strings, arrays and objects, as the standard parser's
+ * jsonPruneEmpty() does. A container whose members all go away goes away
+ * too. Returns -1 on malformed input, 1 when the whole value is empty, 0
+ * with out/olen set: the input span itself when nothing was cut, else a
+ * NUL-terminated arena copy. c->pos ends just after the value.
+ */
+static int
+json_validate_prune(ln_json_ctx_t *c, const char **out, size_t *olen)
+{
+	struct prune_st st;
+	size_t start, end;
+	int r;
+
+	json_skip_ws(c);
+	start = c->pos;
+	st.out = NULL;
+	st.o = 0;
+	st.mark = start;
+	st.vm = c->vm;
+	st.cap = c->len - start + 1;
+	st.oom = 0;
+	c->prune = &st;
+	c->validate_only = true;
+	r = json_parse_value(c, 0);
+	c->prune = NULL;
+	if (r != 0 || st.oom)
+		return -1;
+	if (c->empty)
+		return 1;
+	end = c->pos;
+	if (st.out == NULL) {
+		*out = c->buf + start;
+		*olen = end - start;
+		return 0;
+	}
+	prune_cut(c->buf, &st, prune_vout(&st, end), end);
+	if (st.oom)
+		return -1;
+	st.out[st.o] = '\0';
+	*out = st.out;
+	*olen = st.o;
+	return 0;
 }
 
 /*
@@ -3472,7 +3625,7 @@ vm_rewrite_tab(const ln_vm_t *vm, const ln_instr_t *inst)
 static int
 vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		const char *buf, size_t len, size_t *out_consumed,
-		const struct ln_rw_tab *map)
+		const struct ln_rw_tab *map, int skipempty)
 {
 	ln_json_ctx_t c;
 	uint16_t fn_len;
@@ -3509,6 +3662,48 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		return 0;
 	}
 
+	/* The standard parser merges only an object into the parent. Without
+	 * a rewrite table any other value is stored under the name ".", like
+	 * a named field; with one it maps nothing. */
+	if (inlined && buf[start] != '{' && map == NULL)
+		inlined = 0;
+
+	if (inlined && skipempty) {
+		/* Validate and measure the original, then flatten the pruned
+		 * copy. An all-empty value is stored as "." null, as the
+		 * standard parser does, or maps nothing under a rewrite table. */
+		const char *pr;
+		size_t plen;
+		const int r = json_validate_prune(&c, &pr, &plen);
+
+		if (r < 0)
+			return -1;
+		json_skip_ws(&c);
+		*out_consumed = c.pos;
+		if (r == 1) {
+			if (vm->result == NULL || map != NULL)
+				return 0;
+			if (vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
+				vm->result->flags |= LN_FRESULT_TRUNCATED;
+				return 0;
+			}
+			name = vm_build_field_name(vm, field_name, &fn_len);
+			if (name != NULL && fn_len != 0) {
+				name = ln_arena_strndup(vm->arena, name, fn_len);
+				if (name != NULL)
+					ln_fast_set_null_static(vm->result, name, fn_len);
+			}
+			return 0;
+		}
+		memset(&c, 0, sizeof(c));
+		c.vm = vm;
+		c.buf = pr;
+		c.len = plen;
+		c.map = map;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
+		return json_parse_value(&c, 0);
+	}
+
 	if (inlined) {
 		/* v1 "." : emit dotted leaves at the current context (root here). */
 		c.validate_only = false;
@@ -3520,10 +3715,21 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		return 0;
 	}
 
-	/* Named %field:json%: validate, then store as one RAW JSON field. */
-	c.validate_only = true;
-	if (json_parse_value(&c, 0) != 0) return -1;
-	vlen = c.pos - start;
+	/* Named %field:json%: validate, then store as one RAW JSON field.
+	 * skipempty prunes in the same walk. */
+	if (skipempty) {
+		const int r = json_validate_prune(&c, &val, &vlen);
+
+		if (r < 0)
+			return -1;
+		if (r == 1)
+			val = NULL;
+	} else {
+		c.validate_only = true;
+		if (json_parse_value(&c, 0) != 0) return -1;
+		val = buf + start;
+		vlen = c.pos - start;
+	}
 	json_skip_ws(&c);
 	*out_consumed = c.pos;
 
@@ -3537,10 +3743,17 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 	if (name == NULL || fn_len == 0) return 0;
 
 	name = ln_arena_strndup(vm->arena, name, fn_len);
+	if (name == NULL) return 0;
+	/* All empty: the standard parser stores null. */
+	if (val == NULL) {
+		ln_fast_set_null_static(vm->result, name, fn_len);
+		return 0;
+	}
 	/* libfastjson accepts single-quoted keys/strings. Store those via a
 	 * json-c dump so the output is RFC JSON, matching the walker. The
-	 * RFC-quoted path stays a memcpy. */
-	if (vlen > 0 && memchr(buf + start, '\'', vlen) != NULL) {
+	 * RFC-quoted path stays a memcpy. A pruned value is the json-c dump
+	 * of the pruned text, which holds the same members. */
+	if (vlen > 0 && memchr(val, '\'', vlen) != NULL) {
 		struct json_tokener *tok;
 		struct json_object *obj;
 		const char *dump;
@@ -3548,7 +3761,7 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 
 		tok = json_tokener_new();
 		if (tok == NULL) return 0;
-		obj = json_tokener_parse_ex(tok, buf + start, (int)vlen);
+		obj = json_tokener_parse_ex(tok, val, (int)vlen);
 		json_tokener_free(tok);
 		if (obj == NULL) return -1;
 		dump = json_object_to_json_string(obj);
@@ -3560,10 +3773,10 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		val = ln_arena_strndup(vm->arena, dump, dlen);
 		json_object_put(obj);
 		vlen = dlen;
-	} else {
+	} else if (val == buf + start) {
 		val = ln_arena_strndup(vm->arena, buf + start, vlen);
 	}
-	if (name == NULL || val == NULL) return 0;
+	if (val == NULL) return 0;
 
 	ln_fast_add_rawjson_static(vm->result, name, fn_len, val, (uint32_t)vlen);
 	return 0;
@@ -3631,7 +3844,7 @@ vm_apply_xml(ln_vm_t *vm, const ln_instr_t *inst, const char *ip,
 		return -1;
 	}
 	r = vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str),
-			    rendered, strlen(rendered), &ignored, NULL);
+			    rendered, strlen(rendered), &ignored, NULL, 0);
 	json_object_put(doc);
 	if(r != 0)
 		return -1;
@@ -4525,7 +4738,8 @@ vm_exec_instr(ln_vm_t *vm)
 
 		/* SIMD-flatten nested JSON into dotted flat keys. */
 		if (vm_json_flatten(vm, name, vm->ip, remaining, &len,
-				    vm_rewrite_tab(vm, inst)) != 0)
+				    vm_rewrite_tab(vm, inst),
+				    inst->flags & LN_INSTR_F_SKIPEMPTY) != 0)
 			return -1;
 
 		vm->ip += len;
@@ -5781,7 +5995,8 @@ ln_vm_continue(ln_vm_t *vm)
 		 * On parse failure BACKTRACK restores result->n_fields from the
 		 * fork snapshot, rolling back any partially-emitted leaves. */
 		if (UNLIKELY(vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str), ip,
-					     REMAINING(), &len, vm_rewrite_tab(vm, inst)) != 0)) {
+					     REMAINING(), &len, vm_rewrite_tab(vm, inst),
+					     inst->flags & LN_INSTR_F_SKIPEMPTY) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
@@ -6278,7 +6493,7 @@ ln_vm_continue(ln_vm_t *vm)
 
 		/* SIMD-flatten the CEE JSON body into dotted flat keys. */
 		vm->ip = ip;
-		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len, NULL) != 0)) {
+		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len, NULL, 0) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
