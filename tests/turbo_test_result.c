@@ -300,7 +300,7 @@ static int test_set_string_last_wins(void)
                 "first add");
     TEST_ASSERT(ln_fast_add_string_static(&result, "f", 1, "BB", 2) == 0,
                 "second add");
-    TEST_ASSERT(ln_fast_set_string_static(&result, "f", 1, "CC", 2) == 0,
+    TEST_ASSERT(ln_fast_set_string_static(&result, 0, "f", 1, "CC", 2) == 0,
                 "set overwrites the last slot");
     TEST_ASSERT_EQ(result.n_fields, 2, "set does not append");
     TEST_ASSERT(memcmp(result.fields[0].v.inl, "AA", 2) == 0,
@@ -311,6 +311,48 @@ static int test_set_string_last_wins(void)
                 "get");
     TEST_ASSERT_EQ((int)vlen, 2, "get length");
     TEST_ASSERT(memcmp(val, "CC", 2) == 0, "get matches the set value");
+
+    ln_arena_destroy(&arena);
+    return 1;
+}
+
+/* A field below the floor was stored before a backtrack point: the store
+ * must not touch it, or a rollback of n_fields would keep the new value. */
+static int test_set_string_below_floor(void)
+{
+    ln_arena_t arena;
+    ln_fast_result_t result;
+
+    ln_arena_init(&arena);
+    ln_fast_result_init(&result, &arena);
+
+    TEST_ASSERT(ln_fast_add_string_static(&result, "f", 1, "AA", 2) == 0,
+                "add before the backtrack point");
+    TEST_ASSERT(ln_fast_set_string_static(&result, 1, "f", 1, "BB", 2) == 0,
+                "set above the floor");
+    TEST_ASSERT_EQ(result.n_fields, 2, "set appends a new slot");
+    TEST_ASSERT(memcmp(result.fields[0].v.inl, "AA", 2) == 0,
+                "slot below the floor untouched");
+    TEST_ASSERT((result.fields[1].flags & LN_FFIELD_SUPERSEDES) != 0,
+                "new slot supersedes the earlier field");
+    TEST_ASSERT((result.flags & LN_FRESULT_SUPERSEDE) != 0,
+                "result marked for supersede resolution");
+    TEST_ASSERT(ln_fast_set_string_static(&result, 1, "f", 1, "CC", 2) == 0,
+                "second set above the floor");
+    TEST_ASSERT_EQ(result.n_fields, 2, "second set reuses its slot");
+    TEST_ASSERT((result.fields[1].flags & LN_FFIELD_SUPERSEDES) != 0,
+                "reused slot keeps the supersede mark");
+
+    /* the rollback a backtrack does */
+    result.n_fields = 1;
+    TEST_ASSERT(memcmp(result.fields[0].v.inl, "AA", 2) == 0,
+                "rollback restores the earlier value");
+
+    TEST_ASSERT(ln_fast_set_null_static(&result, 1, "f", 1) == 0,
+                "null set above the floor");
+    TEST_ASSERT_EQ(result.n_fields, 2, "null set appends");
+    TEST_ASSERT_EQ(result.fields[0].type, LN_FTYPE_STRING_INLINE,
+                   "slot below the floor keeps its type");
 
     ln_arena_destroy(&arena);
     return 1;
@@ -1185,6 +1227,7 @@ int main(void)
     RUN_TEST(test_add_string_boundary_48);
     RUN_TEST(test_add_string_empty);
     RUN_TEST(test_set_string_last_wins);
+    RUN_TEST(test_set_string_below_floor);
     printf("\n");
 
     /* Integer field tests */

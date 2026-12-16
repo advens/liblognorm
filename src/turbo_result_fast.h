@@ -251,82 +251,79 @@ ln_fast_add_string_static(ln_fast_result_t *r,
 	return 0;
 }
 
-/**
- * @brief Store a rewrite= string value, backtrack-safe.
+/*
+ * Slot for a last-wins store of name. The latest field of that name is
+ * reused when its index is at or above floor. Below floor it was stored
+ * before a point the VM can backtrack to, and a backtrack only rolls
+ * n_fields back: an overwrite there would survive it and leak a value from
+ * an abandoned branch into the result. Such a name gets a new slot marked
+ * LN_FFIELD_SUPERSEDES instead, which replaces the earlier field once the
+ * rule matches. *keep receives the flag to set after the store, which
+ * resets the flags.
  *
- * A slot stored since first_field (by the parser doing the rewrite) is
- * reused, last write wins. A name an earlier parser of the rule stored is
- * not overwritten: a backtrack only rolls n_fields back and would keep the
- * overwrite. It gets a new slot marked LN_FFIELD_SUPERSEDES, which replaces
- * the earlier field once the rule matches.
+ * @return the slot, or NULL if the result is full.
+ */
+static inline ln_fast_field_t *
+ln_fast_set_slot(ln_fast_result_t *r, uint32_t floor,
+		 const char *name, uint16_t name_len, uint8_t *keep)
+{
+	int i;
+
+	*keep = 0;
+	for (i = (int)r->n_fields - 1; i >= 0; i--) {
+		ln_fast_field_t *const f = &r->fields[i];
+
+		if (f->name_len != name_len)
+			continue;
+		if (f->name != name
+			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
+			continue;
+		if ((uint32_t)i >= floor) {
+			*keep = f->flags & LN_FFIELD_SUPERSEDES;
+			return f;
+		}
+		*keep = LN_FFIELD_SUPERSEDES;
+		r->flags |= LN_FRESULT_SUPERSEDE;
+		break;
+	}
+	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return NULL; }
+	return &r->fields[r->n_fields++];
+}
+
+/**
+ * @brief Last-wins string store, backtrack-safe.
+ *
+ * Replaces the latest field of the same name, matching
+ * json_object_object_add on the walker, unless that field lies below floor
+ * (see ln_fast_set_slot). floor is the n_fields of the latest backtrack
+ * point, or n_fields when the calling parser started, whichever is higher.
  *
  * @return 0 on success, -1 if the result is full.
  */
+static inline int
+ln_fast_set_string_static(ln_fast_result_t *r, uint32_t floor,
+			  const char *name, uint16_t name_len,
+			  const char *val, uint32_t val_len)
+{
+	uint8_t keep;
+	ln_fast_field_t *const f = ln_fast_set_slot(r, floor, name, name_len, &keep);
+
+	if (f == NULL)
+		return -1;
+	ln_fast_store_string(f, name, name_len, val, val_len);
+	f->flags |= keep;
+	return 0;
+}
+
+/* A rewrite= destination: last write wins inside the parser doing the
+ * rewrite (first_field is n_fields when it started), and a name an earlier
+ * parser stored is superseded, not overwritten. */
 static inline int
 ln_fast_set_rewritten_string(ln_fast_result_t *r, uint32_t first_field,
 			     const char *name, uint16_t name_len,
 			     const char *val, uint32_t val_len)
 {
-	int supersedes = 0;
-	int i;
-
-	for (i = (int)r->n_fields - 1; i >= 0; i--) {
-		ln_fast_field_t *const f = &r->fields[i];
-
-		if (f->name_len != name_len)
-			continue;
-		if (f->name != name
-			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
-			continue;
-		if ((uint32_t)i >= first_field) {
-			/* a store resets the flags: keep the supersede mark */
-			const uint8_t keep = f->flags & LN_FFIELD_SUPERSEDES;
-
-			ln_fast_store_string(f, name, name_len, val, val_len);
-			f->flags |= keep;
-			return 0;
-		}
-		supersedes = 1;
-		break;
-	}
-	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return -1; }
-	ln_fast_store_string(&r->fields[r->n_fields], name, name_len, val, val_len);
-	if (supersedes) {
-		r->fields[r->n_fields].flags |= LN_FFIELD_SUPERSEDES;
-		r->flags |= LN_FRESULT_SUPERSEDE;
-	}
-	r->n_fields++;
-	return 0;
-}
-
-/*
- * Replace the last matching name, or append when absent. Backward scan so
- * the write lands on the same slot ln_fast_result_get_string reads, matching
- * json_object_object_add.
- *
- * @return 0 on success, -1 if the result is full.
- */
-static inline int
-ln_fast_set_string_static(ln_fast_result_t *r,
-						  const char *name, uint16_t name_len,
-						  const char *val, uint32_t val_len)
-{
-	int i;
-
-	for (i = (int)r->n_fields - 1; i >= 0; i--) {
-		ln_fast_field_t *const f = &r->fields[i];
-
-		if (f->name_len != name_len)
-			continue;
-		if (f->name != name
-			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
-			continue;
-		ln_fast_store_string(f, name, name_len, val, val_len);
-		return 0;
-	}
-	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return -1; }
-	ln_fast_store_string(&r->fields[r->n_fields++], name, name_len, val, val_len);
-	return 0;
+	return ln_fast_set_string_static(r, first_field, name, name_len, val, val_len);
 }
 
 /**
@@ -400,38 +397,22 @@ ln_fast_add_null_static(ln_fast_result_t *r,
 	return 0;
 }
 
+/* Last-wins JSON null store, backtrack-safe; see ln_fast_set_string_static. */
 static inline int
-ln_fast_set_null_static(ln_fast_result_t *r,
-						const char *name, uint16_t name_len)
+ln_fast_set_null_static(ln_fast_result_t *r, uint32_t floor,
+			const char *name, uint16_t name_len)
 {
-	int i;
+	uint8_t keep;
+	ln_fast_field_t *const f = ln_fast_set_slot(r, floor, name, name_len, &keep);
 
-	for (i = (int)r->n_fields - 1; i >= 0; i--) {
-		ln_fast_field_t *const f = &r->fields[i];
-
-		if (f->name_len != name_len)
-			continue;
-		if (f->name != name
-			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
-			continue;
-		f->name = name;
-		f->name_len = name_len;
-		f->type = LN_FTYPE_NULL;
-		f->flags = LN_FFIELD_STATIC_NAME
-				 | ln_ffield_detect_nested(name, name_len);
-		f->v.i = 0;
-		return 0;
-	}
-	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return -1; }
-	{
-		ln_fast_field_t *f = &r->fields[r->n_fields++];
-		f->name = name;
-		f->name_len = name_len;
-		f->type = LN_FTYPE_NULL;
-		f->flags = LN_FFIELD_STATIC_NAME
-				 | ln_ffield_detect_nested(name, name_len);
-		f->v.i = 0;
-	}
+	if (f == NULL)
+		return -1;
+	f->name = name;
+	f->name_len = name_len;
+	f->type = LN_FTYPE_NULL;
+	f->flags = LN_FFIELD_STATIC_NAME
+		 | ln_ffield_detect_nested(name, name_len) | keep;
+	f->v.i = 0;
 	return 0;
 }
 
