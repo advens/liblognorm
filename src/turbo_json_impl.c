@@ -314,6 +314,12 @@ parse_path(const char *name, uint16_t name_len,
 	while (p < end && n < max_comps) {
 		const char *dot = p;
 		while (dot < end && *dot != '.') dot++;
+		if (dot < end && name_len == 1) {
+			/* "." alone is a plain key, not two empty ones. */
+			comps[0].start = name;
+			comps[0].len = 1;
+			return 1;
+		}
 
 		comps[n].start = p;
 		comps[n].len = (uint16_t)(dot - p);

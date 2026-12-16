@@ -645,6 +645,11 @@ struct data_NameValue {
 	bool unescape;           /* unescape \\ and \<quote> in quoted values */
 };
 
+/* Mirrors parser.c data_JSON. */
+struct data_JSON {
+	int skipempty;
+};
+
 /* Mirrors parser.c data_OpQuotedString. */
 struct data_OpQuotedString {
 	bool escape;
@@ -1029,6 +1034,11 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 	    || op == OP_CEF_HDR || op == OP_FIELD_NAME_VALUE)
 		comp->turbo->code[pc].aux =
 			(uint16_t)ln_rewrite_id_for_parser(prs);
+
+	/* json:skipempty drops empty strings, arrays and objects. */
+	if (op == OP_FIELD_JSON && prs->parser_data != NULL
+	    && ((const struct data_JSON *)prs->parser_data)->skipempty)
+		comp->turbo->code[pc].flags |= LN_INSTR_F_SKIPEMPTY;
 
 	/* string compiles its options (quoting modes, escapes, quote
 	 * characters, permitted set, matching mode, dashIsEmpty) for

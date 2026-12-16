@@ -124,6 +124,47 @@ norm(ln_ctx ctx, const char *line)
 }
 
 /*============================================================================
+ * Parsers TurboVM runs natively compile, whatever flag bits their opcode
+ * uses. Flag bits are per opcode: a bit that means "pooled key and value"
+ * on a static field means something else on json or repeat, and the
+ * program validator must not read it as a pool reference there.
+ *============================================================================*/
+static int
+test_native_parsers_are_available(void)
+{
+    static const char *const rbs[] = {
+        "version=2\nrule=:%f:json:skipempty%\n",
+        "version=2\nrule=:%.:json:skipempty%\n",
+        "version=2\nrule=:%{\"name\":\"a_field_name_longer_than_the_inline_buffer_of_an_instruction\","
+            "\"type\":\"json\",\"skipempty\":true}%\n",
+        "version=2\nrule=:%{\"name\":\"r\",\"type\":\"repeat\","
+            "\"option.permitMismatchInParser\":true,"
+            "\"parser\":{\"name\":\"n\",\"type\":\"number\"},"
+            "\"while\":{\"type\":\"literal\",\"text\":\",\"}}%\n",
+        "version=2\nrule=:%{\"name\":\"f\",\"type\":\"string\","
+            "\"matching.permitted\":[{\"class\":\"alnum\"}],"
+            "\"quoting.escape.mode\":\"double\"}%\n",
+        "version=2\nrule=:%{\"name\":\"f\",\"type\":\"op-quoted-string\",\"escape\":true}%\n",
+        "version=2\nrule=:%f:ipv6%\n",
+        "version=2\nrule=:%f:hexnumber%\n",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(rbs) / sizeof(rbs[0]); i++) {
+        ln_ctx ctx = load_rb(rbs[i]);
+        int ok;
+
+        CHECK(ctx != NULL, "ctx setup");
+        ok = ln_turbo_is_available(ctx) == 1;
+        if (!ok)
+            fprintf(stderr, "  not compiled: %s", rbs[i]);
+        ln_exitCtx(ctx);
+        CHECK(ok, "native parser should compile");
+    }
+    return 1;
+}
+
+/*============================================================================
  * A rulebase that compiles cleanly is available.
  *============================================================================*/
 static int
@@ -517,6 +558,7 @@ main(void)
 {
     printf("=== TurboVM compiler contract ===\n");
     RUN(test_clean_rulebase_is_available);
+    RUN(test_native_parsers_are_available);
     RUN(test_failed_compile_leaves_nothing_runnable);
     RUN(test_long_named_literal_compiles);
     RUN(test_long_unnamed_literal_compiles);

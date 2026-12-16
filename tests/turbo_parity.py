@@ -212,6 +212,20 @@ CASES = [
     # libfastjson, which the walker uses, accepts single-quoted keys and
     # strings. Strict RFC JSON left those values unmatched.
     ("json-single-quote",     "%f:json%end",                "{'a':1}end"),
+    # skipempty drops empty strings, arrays and objects, at any depth.
+    ("json-skipempty",        "%f:json:skipempty%",
+     '{"a":"","b":1,"c":{},"d":[],"e":{"f":""},"g":[1,""]}'),
+    ("json-skipempty-all-empty", "%f:json:skipempty%%r:rest%", '{"a":""} z'),
+    ("json-skipempty-dot",    "%.:json:skipempty%",
+     '{"a":"","b":1,"c":{"d":""},"e":[[],{}],"f":"x"}'),
+    ("json-skipempty-dot-empty", "%.:json:skipempty%%r:rest%", '{"a":"","b":{}} z'),
+    # Only an object merges into the parent; an array is stored as ".".
+    ("json-dot-array",        "%.:json%%r:rest%",           '[1,"a"] z'),
+    ("json-skipempty-single", "%f:json:skipempty%",         "{'a':'','b':'x','c':[null]}"),
+    ("json-skipempty-ws",     "%f:json:skipempty% z",       '{ "a" : "" , "b" : [ ] , "c" : 1 } z'),
+    ("json-skipempty-array",  "%f:json:skipempty%",         '[1,"",[],{"a":[]}]'),
+    ("json-skipempty-nested", "%f:json:skipempty%",
+     '{"a":{"b":{"c":{"d":""}}},"e":" ","f":null,"g":0,"h":false}'),
     ("json-single-quote-space","%f:json%end",               "{'a':1} end"),
     ("json-single-quote-str", "%f:json%",                   "{'a':'b'}"),
     ("json-true-cap",         "%f:json%",                   "{'a':True}"),
