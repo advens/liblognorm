@@ -1178,7 +1178,7 @@ vm_xf_value(ln_vm_t *vm, unsigned xf, const char *val, size_t len,
 /* "decode" on a field: transform the string the previous parser stored.
  * A parser that stored nothing, or stored a number or an object, leaves
  * the last field alone; so does a value that does not decode. */
-static void
+static NOINLINE COLD_FUNC void
 vm_field_xf(ln_vm_t *vm, const ln_instr_t *inst)
 {
 	ln_fast_result_t *const r = vm->result;
@@ -1709,7 +1709,7 @@ vm_field_string(ln_vm_t *vm, const ln_instr_t *inst, const char *p, size_t n,
 /**
  * @brief Add integer field using fast result.
  */
-static inline bool
+static NOINLINE bool
 vm_add_int_field(ln_vm_t *vm, const char *name, int64_t val)
 {
 	uint16_t name_len;
@@ -3150,7 +3150,7 @@ vm_field_of(const ln_fast_field_t *f, const char *name, uint16_t nl, uint16_t pr
 	    && memcmp(f->name + prefix, name, nl) == 0;
 }
 
-static void
+static NOINLINE COLD_FUNC void
 vm_keep_last(ln_vm_t *vm, const ln_instr_t *inst)
 {
 	ln_fast_result_t *const r = vm->result;
@@ -3225,7 +3225,7 @@ vm_keep_last(ln_vm_t *vm, const ln_instr_t *inst)
  * without running the start again, so the start is current. With
  * LN_INSTR_F_BODY_START a type body starts and its OP_KEEP_LAST will
  * look at the fields stored from here on. */
-static inline void
+static NOINLINE COLD_FUNC void
 vm_bind(ln_vm_t *vm, const ln_instr_t *inst)
 {
 	ln_fast_result_t *const r = vm->result;
