@@ -211,6 +211,37 @@ ln_fast_name_taken(const ln_fast_result_t *r, const char *name, uint16_t name_le
 	return 0;
 }
 
+/* gcc on x86-64 copies short inline values with memcpy(): there the larger
+ * store code of ln_copy_short() costs more across rulebases than the short
+ * "rep movsb" it replaces. */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#define LN_FAST_COPY_MEMCPY 1
+#else
+/* Copy n < LN_FAST_INLINE_SIZE bytes with fixed-size moves that may
+ * overlap, never reading outside [src, src + n). Clang and AArch64 builds
+ * parse faster with it than with a variable-length memcpy. */
+static inline void
+ln_copy_short(char *dst, const char *src, uint32_t n)
+{
+	if (n >= 16) {
+		memcpy(dst, src, 16);
+		if (n > 32)
+			memcpy(dst + 16, src + 16, 16);
+		memcpy(dst + n - 16, src + n - 16, 16);
+	} else if (n >= 8) {
+		memcpy(dst, src, 8);
+		memcpy(dst + n - 8, src + n - 8, 8);
+	} else if (n >= 4) {
+		memcpy(dst, src, 4);
+		memcpy(dst + n - 4, src + n - 4, 4);
+	} else if (n > 0) {
+		dst[0] = src[0];
+		dst[n / 2] = src[n / 2];
+		dst[n - 1] = src[n - 1];
+	}
+}
+#endif
+
 static inline void
 ln_fast_store_string(ln_fast_field_t *f,
 					 const char *name, uint16_t name_len,
@@ -222,7 +253,11 @@ ln_fast_store_string(ln_fast_field_t *f,
 			 | ln_ffield_detect_nested(name, name_len);
 	if (val_len < LN_FAST_INLINE_SIZE) {
 		f->type = LN_FTYPE_STRING_INLINE;
+#ifdef LN_FAST_COPY_MEMCPY
 		memcpy(f->v.inl, val, val_len);
+#else
+		ln_copy_short(f->v.inl, val, val_len);
+#endif
 		f->v.inl[val_len] = '\0';
 	} else {
 		f->type = LN_FTYPE_STRING;
