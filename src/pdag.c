@@ -254,6 +254,7 @@ ln_newParser(ln_ctx ctx,
 	if(json != NULL) {
 		assignedPrio = json_object_get_int(json);
 	}
+
 	LN_DBGPRINTF(ctx, "assigned priority is %d", assignedPrio);
 
 	/* we need to remove already processed items from the config, so

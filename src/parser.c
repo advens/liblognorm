@@ -42,6 +42,7 @@
 #include "internal.h"
 #include "parser.h"
 #include "rewrite.h"
+#include "transform.h"
 #include "samp.h"
 #include "helpers.h"
 
@@ -78,31 +79,18 @@ hParseInt(const unsigned char **buf, size_t *lenBuf)
 	return i;
 }
 
-/* Store one rewritten value under the destination of e, lowercased when
- * the entry asks for it. A later value for the same destination replaces
- * the earlier one. */
+/* Store one rewritten value under the destination of e, after the
+ * transforms the entry asks for. A later value for the same destination
+ * replaces the earlier one. */
 static int
 rwPutJSON(struct json_object *const obj, const struct ln_rw_ent *const e,
 	const char *const val, const size_t len)
 {
 	struct json_object *json;
-	char *buf;
 
 	if(len > INT_MAX)
 		return LN_WRONGPARSER;
-	if(!e->lower) {
-		json = json_object_new_string_len(val, (int)len);
-	} else {
-		if((buf = malloc(len + 1)) == NULL)
-			return LN_NOMEM;
-		for(size_t k = 0 ; k < len ; ++k) {
-			const char c = val[k];
-			buf[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
-		}
-		buf[len] = '\0';
-		json = json_object_new_string_len(buf, (int)len);
-		free(buf);
-	}
+	json = ln_xf_new_string(e->xf, val, len);
 	if(json == NULL)
 		return LN_NOMEM;
 	json_object_object_add(obj, e->dst, json);
@@ -3259,19 +3247,7 @@ parseNameValue(npb_t *const npb,
 
 		if(ent == NULL)
 			goto done;
-		if(ent->lower && vlen > 0) {
-			size_t k;
-
-			CHKN(name = malloc(vlen));
-			memcpy(name, vstr, vlen);
-			for(k = 0; k < vlen; ++k) {
-				if(name[k] >= 'A' && name[k] <= 'Z')
-					name[k] = (char)(name[k] + 32);
-			}
-			CHKN(json = json_object_new_string_len(name, vlen));
-		} else {
-			CHKN(json = json_object_new_string_len(vstr, vlen));
-		}
+		CHKN(json = ln_xf_new_string(ent->xf, vstr, vlen));
 		json_object_object_add(valroot, ent->dst, json);
 		goto done;
 	}
@@ -3738,14 +3714,18 @@ cefParseExtensions(npb_t *const npb,
 				++iDst;
 			}
 			value[iDst] = '\0';
-			if(ent != NULL && ent->lower) {
+			json_object *json;
+			if(ent != NULL && ent->xf == LN_XF_LOWER) {
+				/* value is our own copy: lowercase it in place */
 				for(size_t k = 0 ; k < iDst ; ++k) {
 					if(value[k] >= 'A' && value[k] <= 'Z')
 						value[k] = (char)(value[k] + 32);
 				}
+				CHKN(json = json_object_new_string_len(value, (int)iDst));
+			} else {
+				CHKN(json = ln_xf_new_string((ent != NULL) ? ent->xf : 0,
+					value, iDst));
 			}
-			json_object *json;
-			CHKN(json = json_object_new_string(value));
 			json_object_object_add(jroot, (ent != NULL) ? ent->dst : name, json);
 			free(name); name = NULL;
 			free(value); value = NULL;

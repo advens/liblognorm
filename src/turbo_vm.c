@@ -18,6 +18,7 @@
 #include "turbo_vm_opt.h"
 #include "turbo_simd.h"
 #include "rewrite.h"
+#include "transform.h"
 /* enum FMT_MODE value FMT_AS_TIMESTAMP_UX_MS; kept in lockstep with parser.c. */
 #define FMT_MODE_TIMESTAMP_UX_MS 3
 #include <string.h>
@@ -1114,6 +1115,64 @@ cef_name_ok(const char *s, size_t n)
  * header fields. Same order as the header name arrays of both dispatchers. */
 static const uint8_t cef_hdr_lens[6] = { 12, 13, 13, 11, 4, 8 };
 
+/* ASCII lowercase in place. */
+static inline void
+vm_ascii_lower(char *s, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (s[i] >= 'A' && s[i] <= 'Z')
+			s[i] = (char)(s[i] + 32);
+	}
+}
+
+/* |lower alone: an arena copy from the first uppercase letter on, or val
+ * itself when it has none. NULL on arena failure. */
+static inline const char *
+vm_lower_value(ln_vm_t *vm, const char *val, size_t len)
+{
+	size_t i = 0;
+	char *copy;
+
+	while (i < len && !(val[i] >= 'A' && val[i] <= 'Z'))
+		i++;
+	if (i == len)
+		return val;
+	copy = (char *)ln_arena_alloc(vm->arena, len);
+	if (copy == NULL)
+		return NULL;
+	memcpy(copy, val, len);
+	vm_ascii_lower(copy + i, len - i);
+	return copy;
+}
+
+/* The value after the LN_XF_* transforms in xf: a new arena copy, or val
+ * itself when there is nothing to change. NULL on arena failure. */
+static __attribute__((noinline)) const char *
+vm_xf_value(ln_vm_t *vm, unsigned xf, const char *val, size_t len,
+	    size_t *out_len)
+{
+	size_t cap, n;
+	char *buf;
+
+	*out_len = len;
+	if (xf == LN_XF_LOWER)
+		return vm_lower_value(vm, val, len);
+	if (xf == 0 || len == 0 || !ln_xf_may_change(xf, val, len))
+		return val;
+	cap = ln_xf_bound(xf, len);
+	if (cap == 0)
+		return val;
+	buf = (char *)ln_arena_alloc(vm->arena, cap);
+	if (buf == NULL)
+		return NULL;
+	if (!ln_xf_apply(xf, val, len, buf, cap, &n))
+		return val;
+	*out_len = n;
+	return buf;
+}
+
 /* Store one value under its rewrite destination: a CEF header field or
  * extension, a name-value pair, or an XML element or attribute. Called
  * only when the lookup hit; a miss stores nothing. first_field is n_fields
@@ -1126,22 +1185,17 @@ vm_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
 	const char *full_name;
 	uint16_t full_len;
 	char *name;
-	const char *v = val;
 	size_t n = val_len;
+	const char *v;
 
-	if (e->lower && val_len > 0) {
-		char *copy = (char *)ln_arena_alloc(vm->arena, val_len);
-		size_t i;
-
-		if (copy == NULL)
-			return -1;
-		memcpy(copy, val, val_len);
-		for (i = 0; i < val_len; i++) {
-			if (copy[i] >= 'A' && copy[i] <= 'Z')
-				copy[i] = (char)(copy[i] + 32);
-		}
-		v = copy;
-	}
+	if (e->xf == 0)
+		v = val;
+	else if (e->xf == LN_XF_LOWER)
+		v = vm_lower_value(vm, val, val_len);
+	else
+		v = vm_xf_value(vm, e->xf, val, val_len, &n);
+	if (v == NULL)
+		return -1;
 	name = ln_arena_strndup(vm->arena, e->dst, e->dlen);
 	if (name == NULL)
 		return -1;
@@ -2889,17 +2943,6 @@ json_unescape_arena(ln_vm_t *vm, const char *s, size_t n, size_t *out_len)
 	return dst;
 }
 
-static void
-json_ascii_lower(char *s, size_t n)
-{
-	size_t i;
-
-	for (i = 0; i < n; i++) {
-		if (s[i] >= 'A' && s[i] <= 'Z')
-			s[i] = (char)(s[i] + 32);
-	}
-}
-
 /*
  * Resolve the name this leaf is stored under.
  * Returns 1 and fills key/klen when the leaf is kept, 0 when a rewrite
@@ -2907,12 +2950,12 @@ json_ascii_lower(char *s, size_t n)
  * With no table the name is the dotted path, as before.
  */
 static int
-json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, int *lower)
+json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, unsigned *xf)
 {
 	const char *src;
 	size_t slen;
 
-	*lower = 0;
+	*xf = 0;
 	if (c->map != NULL) {
 		const struct ln_rw_ent *e = ln_rw_lookup(c->map, c->key, c->key_len);
 
@@ -2920,7 +2963,7 @@ json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, int *lower)
 			return 0;
 		src = e->dst;
 		slen = e->dlen;
-		*lower = e->lower;
+		*xf = e->xf;
 	} else {
 		src = c->key;
 		slen = c->key_len;
@@ -3149,13 +3192,14 @@ json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	const char *key;
 	const char *val;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
 	if (c->vm->result == NULL) return;
-	took = json_take_key(c, &key, &klen, &lower);
+	took = json_take_key(c, &key, &klen, &xf);
 	if (took <= 0) return;
-	if (!lower && raw_len < LN_FAST_INLINE_SIZE
+	if (xf == 0 && raw_len < LN_FAST_INLINE_SIZE
 	    && memchr(raw, '\\', raw_len) == NULL) {
 		/* The store copies a short value into the field, so the input
 		 * span needs no arena copy first. A longer value keeps one: the
@@ -3166,8 +3210,11 @@ json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	} else {
 		val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
 		if (!val) return;
-		if (lower)
-			json_ascii_lower((char *)val, vlen);
+		if (xf == LN_XF_LOWER)
+			vm_ascii_lower((char *)val, vlen);	/* val is an arena copy */
+		else if (xf != 0
+			 && (val = vm_xf_value(c->vm, xf, val, vlen, &vlen)) == NULL)
+			return;
 	}
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
@@ -3198,12 +3245,13 @@ json_emit_rawjson(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	const char *key;
 	const char *val;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return 0;
 	if (c->vm->result == NULL) return 0;
-	took = json_take_key(c, &key, &klen, &lower);
-	(void)lower;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
 	if (took == 0) return 0;          /* unmapped, or the field cap */
 	if (took < 0) return -1;
 	val = ln_arena_strndup(c->vm->arena, raw, raw_len);
@@ -3230,12 +3278,13 @@ json_emit_int(ln_json_ctx_t *c, int64_t v)
 {
 	const char *key;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
 	if (c->vm->result == NULL) return;
-	took = json_take_key(c, &key, &klen, &lower);
-	(void)lower;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
 	if (took <= 0) return;
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
@@ -3259,12 +3308,13 @@ json_emit_double(ln_json_ctx_t *c, double v)
 {
 	const char *key;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
 	if (c->vm->result == NULL) return;
-	took = json_take_key(c, &key, &klen, &lower);
-	(void)lower;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
 	if (took <= 0) return;
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
@@ -3326,12 +3376,13 @@ json_emit_bool(ln_json_ctx_t *c, bool v)
 {
 	const char *key;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
 	if (c->vm->result == NULL) return;
-	took = json_take_key(c, &key, &klen, &lower);
-	(void)lower;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
 	if (took <= 0) return;
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
@@ -3357,12 +3408,13 @@ json_emit_null(ln_json_ctx_t *c)
 {
 	const char *key;
 	uint16_t klen;
-	int lower, took;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
 	if (c->vm->result == NULL) return;
-	took = json_take_key(c, &key, &klen, &lower);
-	(void)lower;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
 	if (took <= 0) return;
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
@@ -3950,19 +4002,17 @@ struct vm_xml_rw {
 };
 
 /* rewrite= store for %.:xml%. The value lives only for the call, so it is
- * copied into the arena; with |lower vm_store_rewritten makes that copy. */
+ * copied into the arena first; vm_store_rewritten may copy it again to
+ * apply the entry's transforms. */
 static int
 vm_xml_store(void *cookie, const struct ln_rw_ent *e, const char *val,
 	     size_t len)
 {
 	struct vm_xml_rw *const c = cookie;
-	const char *v = val;
+	const char *const v = ln_arena_strndup(c->vm->arena, val, len);
 
-	if (!e->lower || len == 0) {
-		v = ln_arena_strndup(c->vm->arena, val, len);
-		if (v == NULL)
-			return LN_NOMEM;
-	}
+	if (v == NULL)
+		return LN_NOMEM;
 	/* A full result is flagged truncated; the match goes on, as for the
 	 * CEF header fields. */
 	(void)vm_store_rewritten(c->vm, e, v, len, c->first_field);

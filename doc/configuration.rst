@@ -1489,11 +1489,12 @@ itself. ``annotate=`` is unchanged.
 
 ::
 
-    rewrite=<tag>:<source key>=<destination key>[|lower]
+    rewrite=<tag>:<source key>=<destination key>[|<transform>]...
 
 The source key is the dotted path the JSON walker already builds
-(``alert.signature_id``, ``src_ip``). One mapping per line. ``|lower``
-ASCII-lowercases a string value. A key with no mapping is not stored.
+(``alert.signature_id``, ``src_ip``). One mapping per line. A key with
+no mapping is not stored. A transform changes a string value before it
+is stored; see `Value transforms`_.
 A rule with no ``rewrite=`` line stores every key, as before. A dotted
 destination such as ``source.ip`` is one key on the standard parser
 (``"source.ip"``); TurboVM nests it (``{"source":{"ip":...}}``), as it does
@@ -1562,6 +1563,42 @@ field type.
     rewrite=evt:Event.System.Provider.@Name=event.provider
     rewrite=evt:Event.System.Computer=host.name|lower
     rule=evt:%.:xml%
+
+Value transforms
+................
+
+A transform follows the destination as ``|<name>``. A mapping takes at
+most one decoder, and ``|lower`` after it; the decoder runs first.
+
+``lower``
+    ASCII-lowercases the value.
+
+``mime``
+    Decodes RFC 2047 encoded words (``=?UTF-8?Q?r=C3=A9union?=``,
+    ``=?utf-8?B?w4p0cmU=?=``) anywhere in the value. Text around the
+    words is kept; whitespace between two adjacent words is dropped.
+    The charsets are UTF-8, US-ASCII, ISO-8859-1, ISO-8859-15 and
+    Windows-1252; a word in another charset is kept as it was read.
+    This is the form mail gateways use for a subject or a file name.
+
+``qp``
+    Decodes a quoted-printable value (RFC 2045) read as UTF-8: ``=XX``
+    is a byte and ``=`` at a line end is a soft line break.
+
+``base64``
+    Decodes a base64 value; whitespace inside it is ignored.
+
+A value is stored as it was read when it does not decode: not base64,
+no encoded word, or a result that is not valid UTF-8 or contains a NUL
+byte. In a CEF extension the CEF escapes are removed first, so
+``msg=\=?UTF-8?Q?caf\=C3\=A9?\=`` gives ``café``.
+
+::
+
+    rewrite=esa:msg=email.subject|mime
+    rewrite=esa:suser=email.from.address|lower
+    rule=esa:%.:cef%
+
 
 Examples
 --------
