@@ -4436,6 +4436,7 @@ vm_repeat(ln_vm_t *vm, const ln_instr_t *inst)
 	int merge;
 	int permit;
 	int n_iter = 0;
+	const char *last_good;
 	json_object *arr = NULL;
 	const char *js;
 	char *copy;
@@ -4465,21 +4466,40 @@ vm_repeat(ln_vm_t *vm, const ln_instr_t *inst)
 		}
 	}
 
+	/* Where the walker resumes on a permitted parser miss: after the last
+	 * element that parsed, before the separator that followed it. */
+	last_good = vm->ip;
 	for (;;) {
 		uint8_t n0 = vm->result ? vm->result->n_fields : 0;
 		int pr;
 
 		vm->fail_on_dup = (inst->aux & 1) != 0;
-		pr = vm_exec_sub(vm, parser_pc);
+		/* Each iteration is packed into its own object, so its field
+		 * names are relative to it. Under a custom type the context
+		 * would prefix them (x.v, x..); the root context keeps them
+		 * bare, as in the standard parser. */
+		if (name != NULL && !merge) {
+			if (!vm_push_field_ctx(vm, ".", false))
+				goto fail;
+			pr = vm_exec_sub(vm, parser_pc);
+			vm_pop_field_ctx(vm);
+		} else {
+			pr = vm_exec_sub(vm, parser_pc);
+		}
 		vm->fail_on_dup = 0;
 		if (pr != 0) {
 			/* Walker: a parser miss fails the whole repeat unless
 			 * permitMismatchInParser, which keeps what was collected. */
-			if (permit)
+			if (permit) {
+				if (vm->result)
+					vm->result->n_fields = n0;
+				vm->ip = last_good;
 				break;
+			}
 			goto fail;
 		}
 		n_iter++;
+		last_good = vm->ip;
 		if (!merge && name != NULL && vm->result) {
 			json_object *elem = vm_pack_iter(vm->result, n0);
 			if (elem == NULL)

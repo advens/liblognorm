@@ -298,8 +298,6 @@ CASES = [
      "the_quick_brown_fox_jumps_over_the_lazy_dog_and_then_some_more %f:word%",
      "the_quick_brown_fox_jumps_over_the_lazy_dog_and_then_some_more hello"),
 
-    # repeat: parser-sub loops while while-sub matches. The result is a JSON
-    # array, or the "." inner name unwraps to an array of scalars.
     ("repeat-numbers",
      'a %{"name":"numbers","type":"repeat","parser":{"name":"n","type":"number"},'
      '"while":{"type":"literal","text":", "}}% b %w:word%',
@@ -398,6 +396,8 @@ def run(turbo, rule, line, preamble=(), tags=""):
         p = subprocess.run(args, input=(line + "\n").encode(),
                            capture_output=True, timeout=15)
         out = p.stdout.decode(errors="replace").strip()
+        if turbo and b"turbo: rulebase not compiled" in p.stderr:
+            return {"__turbo_not_compiled__": True}
         try:
             return json.loads(out)
         except ValueError:
