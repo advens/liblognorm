@@ -39,6 +39,7 @@ for bad in \
     reset_rules
     add_rule 'version=2'
     add_rule "rule=:%{$bad}%"
+    # shellcheck disable=SC2154 # cmd is set by exec.sh
     printf 'x\n' | $cmd -r "$(rulebase_file_name)" -e json >/dev/null 2>"$err_file" || true
     if ! grep -q 'decode: ' "$err_file"; then
         cat "$err_file"

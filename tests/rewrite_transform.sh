@@ -62,6 +62,7 @@ for bad in 'mime|base64' 'rot13'; do
     add_rule 'version=2'
     add_rule "rewrite=kv:s=subject|$bad"
     add_rule 'rule=kv:KV %.:name-value-list%'
+    # shellcheck disable=SC2154 # cmd is set by exec.sh
     printf 'KV s=x\n' | $cmd -r "$(rulebase_file_name)" -e json >/dev/null 2>"$err_file" || true
     if ! grep -Eq 'rewrite: (only one decoder|unknown transform)' "$err_file"; then
         cat "$err_file"
