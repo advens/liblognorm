@@ -755,19 +755,16 @@ vm_pop_field_ctx(ln_vm_t *vm)
 	 * A named parser that stored nothing still yields an (empty) object in the
 	 * standard parser: a custom type whose members are all "-", or one whose
 	 * matching alternative is an empty literal. Emitting nothing here would
-	 * make the field absent instead of empty. Popped first, so the name is
-	 * built against the enclosing context.
+	 * make the field absent instead of empty. A context stores its whole
+	 * path (vm_push_field_ctx composes it under a named parent), so the
+	 * name is used as is; prefixing it again gave f.f.Extensions.
 	 */
 	if (!closed->discard && closed->name != NULL && closed->name[0] != '\0'
 	    && !(closed->name[0] == '.' && closed->name[1] == '\0')
 	    && vm->result != NULL
-	    && vm->result->n_fields == closed->n_fields_at_push) {
-		uint16_t nlen;
-		const char *full = vm_build_field_name(vm, closed->name, &nlen);
-
-		if (full != NULL && full[0] != '\0')
-			ln_fast_add_rawjson_static(vm->result, full, nlen, "{}", 2);
-	}
+	    && vm->result->n_fields == closed->n_fields_at_push)
+		ln_fast_add_rawjson_static(vm->result, closed->name,
+					   closed->name_len, "{}", 2);
 
 	TRACE("[CTX] pop (sp=%u)\n", vm->field_ctx_sp);
 
@@ -3596,22 +3593,20 @@ vm_op_cef_hdr(ln_vm_t *vm, const ln_instr_t *inst)
 							 field_len, cef_first);
 		}
 
-		if (hdr_idx < 5) {
-			/* Expect pipe separator between fields */
-			if (p >= end || *p != '|') {
-				if (name[0]) vm_pop_field_ctx(vm);
-				return -1;
-			}
-			p++; /* skip '|' */
-		} else {
-			/* After last header field, skip '|' if present */
-			if (p < end && *p == '|') p++;
+		/* Every header field ends with '|', the severity too; the
+		 * walker refuses a header that stops before it. */
+		if (p >= end || *p != '|') {
+			if (name[0]) vm_pop_field_ctx(vm);
+			return -1;
 		}
+		p++; /* skip '|' */
 	}
 
 	/* Parse extensions: key=value pairs separated by spaces.
-	 * Push "Extensions" sub-context. */
-	if (p < end) {
+	 * Push "Extensions" sub-context. Without a rewrite table the
+	 * walker stores "Extensions" even when there are none; the
+	 * context emits {} when it closes empty. */
+	if (map == NULL || p < end) {
 		/* Extensions nest under the field, so compose "<field>.Extensions"
 		 * (the context stack tracks only the top level). */
 		const char *ext_ctx = "Extensions";
