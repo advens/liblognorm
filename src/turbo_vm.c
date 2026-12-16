@@ -2682,96 +2682,55 @@ json_skip_ws(ln_json_ctx_t *c)
 }
 
 /*
- * Validate that every backslash escape in a JSON string body is well-formed:
- * one of \" \\ \/ \b \f \n \r \t, or \u followed by four hex digits. Returns 0
- * if all escapes are valid, -1 otherwise. The caller skips this pass for bodies
- * with no backslash.
- */
-static int
-json_validate_escapes(const char *s, size_t n)
-{
-	size_t i = 0;
-
-	while (i < n) {
-		if (s[i] != '\\') { i++; continue; }
-		if (n - i < 2) return -1;           /* trailing backslash */
-		switch (s[i + 1]) {
-		case '"': case '\'': case '\\': case '/': case 'b':
-		case 'f': case 'n': case 'r': case 't':
-			i += 2;
-			break;
-		case 'u': {
-			size_t k;
-			if (n - i < 6) return -1;       /* need \uXXXX */
-			for (k = 2; k < 6; k++) {
-				char h = s[i + k];
-				if (!((h >= '0' && h <= '9') ||
-				      (h >= 'a' && h <= 'f') ||
-				      (h >= 'A' && h <= 'F')))
-					return -1;
-			}
-			i += 6;
-			break;
-		}
-		default:
-			return -1;                      /* unknown escape */
-		}
-	}
-	return 0;
-}
-
-/*
- * Stage-1 SIMD scan of a JSON string body starting just AFTER the opening
- * quote. Uses ln_simd_find_char() to leap to the next '"' and corrects for
- * backslash escapes scalarly (escapes are rare in typical log JSON, so the SIMD
- * leap dominates). On return str/slen describe the raw (still-escaped) body
- * and ctx->pos points just past the closing quote. Returns -1 if unterminated
- * or if the body contains a malformed escape.
+ * Scan a JSON string body starting just AFTER the opening quote. One SIMD
+ * search stops on the quote or on a backslash; an escape is checked where it
+ * stands (one of \" \' \\ \/ \b \f \n \r \t, or \u and four hex digits) and
+ * skipped, so an escaped quote never ends the body. On return str/slen
+ * describe the raw (still-escaped) body and ctx->pos points just past the
+ * closing quote. Returns -1 if unterminated or if an escape is malformed: a
+ * captured JSON value is emitted verbatim and must stay valid.
  */
 static int
 json_scan_string(ln_json_ctx_t *c, const char **str, size_t *slen, char quote)
 {
-	size_t start = c->pos;          /* first byte of body */
-	size_t p = c->pos;
+	const char *const b = c->buf;
+	const size_t start = c->pos;	/* first byte of body */
+	size_t p = start;
 
 	for (;;) {
-		size_t rem = c->len - p;
-		size_t off;
-		size_t bs = 0;
-		size_t q;
-		/* Length-gated SIMD: typical log JSON is structurally dense (short
-		 * string bodies, structural bytes a few bytes apart) so a 16-wide
-		 * vector scan loses its per-chunk setup cost against a tight scalar
-		 * loop on short bodies. We only pay for SIMD once a long body
-		 * (>= 2 vector widths) is plausible: that captures the long values
-		 * (URLs, long identifiers) where the leap actually pays off. Net:
-		 * scalar-or-better on dense JSON, SIMD win on long values, zero
-		 * regression elsewhere. */
-		if (rem >= 2 * LN_SIMD_WIDTH) {
-			off = ln_simd_find_char(c->buf + p, rem, quote);
-		} else {
-			off = 0;
-			while (off < rem && c->buf[p + off] != quote) off++;
-		}
-		if (off >= rem) return -1;  /* no closing quote */
-		p += off;
-		/* count preceding backslashes to know if this quote is escaped */
-		q = p;
-		while (q > start && c->buf[q - 1] == '\\') { bs++; q--; }
-		if ((bs & 1) == 0) {        /* even => real closing quote */
-			*str = c->buf + start;
-			*slen = p - start;
-			c->pos = p + 1;         /* consume closing quote */
-			/* A captured JSON value is emitted verbatim, so any escape it
-			 * contains must be well-formed for the output to stay valid. */
-			if (memchr(*str, '\\', *slen) &&
-			    json_validate_escapes(*str, *slen) != 0)
+		p += str_find2(b + p, c->len - p, quote, '\\');
+		if (p >= c->len)
+			return -1;		/* no closing quote */
+		if (b[p] == quote)
+			break;
+		if (c->len - p < 2)
+			return -1;		/* trailing backslash */
+		switch (b[p + 1]) {
+		case '"': case '\'': case '\\': case '/': case 'b':
+		case 'f': case 'n': case 'r': case 't':
+			p += 2;
+			break;
+		case 'u': {
+			size_t k;
+
+			if (c->len - p < 6)
 				return -1;
-			return 0;
+			for (k = 2; k < 6; k++)
+				if (!((b[p + k] >= '0' && b[p + k] <= '9')
+				      || ((b[p + k] | 0x20) >= 'a'
+					  && (b[p + k] | 0x20) <= 'f')))
+					return -1;
+			p += 6;
+			break;
 		}
-		p++;                        /* escaped quote, keep scanning */
-		if (p >= c->len) return -1;
+		default:
+			return -1;		/* unknown escape */
+		}
 	}
+	*str = b + start;
+	*slen = p - start;
+	c->pos = p + 1;			/* consume closing quote */
+	return 0;
 }
 
 /*
