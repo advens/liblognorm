@@ -11,6 +11,7 @@ TESTS_TURBO_SHELLS = \
 	field_json_turbo_depth.sh \
 	field_json_turbo_fieldcap.sh \
 	field_turbo_long_name.sh \
+	field_turbo_data_keys.sh \
 	field_turbo_types.sh \
 	field_cef_rewrite.sh \
 	field_turbo_date_grammar.sh \

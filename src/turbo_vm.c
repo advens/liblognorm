@@ -1600,23 +1600,6 @@ vm_field_string(ln_vm_t *vm, const ln_instr_t *inst, const char *p, size_t n,
 	return 0;
 }
 
-/* Last-wins string field. CEF extensions use json_object_object_add, which
- * replaces a name already present (HTML in a value can mint a second href=). */
-static inline bool
-vm_set_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
-{
-	uint16_t name_len;
-	const char *full_name;
-
-	if (!vm->result) return true;
-
-	full_name = vm_build_field_name(vm, name, &name_len);
-	if (!full_name || !full_name[0]) return true;
-
-	return ln_fast_set_string_static(vm->result, vm_field_floor(vm),
-					 full_name, name_len, val, len) == 0;
-}
-
 /**
  * @brief Add integer field using fast result.
  */
@@ -1639,19 +1622,80 @@ vm_add_int_field(ln_vm_t *vm, const char *name, int64_t val)
 }
 
 /*
- * JSON null field, last-wins. A valueless iptables flag is a key with a
- * null value in the standard parser, not a key with an empty string.
+ * Full name of a key read from the message (name-value-list, checkpoint-lea,
+ * iptables, CEF extensions). Such a key is data: "-", "." and ".." are
+ * ordinary keys here, not the field-name directives vm_build_field_name()
+ * applies to names from the rulebase. Resolving them as directives let a
+ * log line drop a pair ("-") or write a value under the enclosing field's
+ * own name (".."), next to the object the parser builds there. The key is
+ * always placed under the current context, so it cannot leave it.
  */
+static const char *
+vm_build_key_name(ln_vm_t *vm, const char *key, uint16_t *out_len)
+{
+	const char *ctx_name;
+	uint16_t ctx_len;
+	size_t klen;
+	char *full;
+
+	*out_len = 0;
+	if (key == NULL)
+		return NULL;
+	if (vm->field_ctx_sp > 0 && vm->field_ctx[vm->field_ctx_sp - 1].discard)
+		return NULL;
+	klen = strlen(key);
+	ctx_name = vm_get_context_name(vm);
+	ctx_len = vm_get_context_name_len(vm);
+	if (ctx_name == NULL || ctx_len == 0
+	    || (ctx_len == 1 && ctx_name[0] == '.')) {
+		if (klen == 0 || klen > UINT16_MAX)
+			return NULL;
+		*out_len = (uint16_t)klen;
+		return key;
+	}
+	if ((size_t)ctx_len + 1 + klen > UINT16_MAX)
+		return NULL;
+	full = (char *)ln_arena_alloc(vm->arena, (size_t)ctx_len + 1 + klen + 1);
+	if (full == NULL)
+		return NULL;
+	memcpy(full, ctx_name, ctx_len);
+	full[ctx_len] = '.';
+	memcpy(full + ctx_len + 1, key, klen + 1);
+	*out_len = (uint16_t)(ctx_len + 1 + klen);
+	return full;
+}
+
+/* Last-wins string value under a key read from the message. CEF extensions
+ * use json_object_object_add, which replaces a name already present (HTML
+ * in a value can mint a second href=). */
 static inline bool
-vm_set_null_field(ln_vm_t *vm, const char *name)
+vm_set_key_string(ln_vm_t *vm, const char *key, const char *val, size_t len)
 {
 	uint16_t name_len;
 	const char *full_name;
 
 	if (!vm->result) return true;
 
-	full_name = vm_build_field_name(vm, name, &name_len);
-	if (!full_name || !full_name[0]) return true;
+	full_name = vm_build_key_name(vm, key, &name_len);
+	if (!full_name) return true;
+
+	return ln_fast_set_string_static(vm->result, vm_field_floor(vm),
+					 full_name, name_len, val, len) == 0;
+}
+
+/* Last-wins null value under a key read from the message. A valueless
+ * iptables flag is a key with a null value in the standard parser, not a
+ * key with an empty string. */
+static inline bool
+vm_set_key_null(ln_vm_t *vm, const char *key)
+{
+	uint16_t name_len;
+	const char *full_name;
+
+	if (!vm->result) return true;
+
+	full_name = vm_build_key_name(vm, key, &name_len);
+	if (!full_name) return true;
 
 	return ln_fast_set_null_static(vm->result, vm_field_floor(vm),
 				       full_name, name_len) == 0;
@@ -1771,7 +1815,7 @@ vm_checkpoint_lea(ln_vm_t *vm, const char *ctx_name, char term)
 		arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
 		if (!arena_name)
 			goto fail;
-		vm_set_string_field(vm, arena_name, val_start, val_len);
+		vm_set_key_string(vm, arena_name, val_start, val_len);
 		n_pairs++;
 	}
 
@@ -1831,9 +1875,9 @@ vm_v2_iptables(ln_vm_t *vm, const char *ctx_name)
 			val_start = p;
 			val_len = ln_simd_find_space(p, (size_t)(end - p));
 			p += val_len;
-			if (!vm_set_string_field(vm, arena_name, val_start, val_len))
+			if (!vm_set_key_string(vm, arena_name, val_start, val_len))
 				goto fail;
-		} else if (!vm_set_null_field(vm, arena_name)) {
+		} else if (!vm_set_key_null(vm, arena_name)) {
 			goto fail;
 		}
 		n_pairs++;
@@ -4028,7 +4072,7 @@ vm_op_name_value(ln_vm_t *vm, const ln_instr_t *inst)
 
 			/* Replacing add: the walker uses json_object_object_add, so a
 			 * second pair with the same name overwrites the first. */
-			vm_set_string_field(vm, arena_name, val_start, val_len);
+			vm_set_key_string(vm, arena_name, val_start, val_len);
 		}
 		n_pairs++;
 
@@ -4221,7 +4265,7 @@ vm_op_cef_hdr(ln_vm_t *vm, const ln_instr_t *inst)
 				if (name[0]) vm_pop_field_ctx(vm);
 				return -1;
 			}
-			vm_set_string_field(vm, arena_key,
+			vm_set_key_string(vm, arena_key,
 								val_span, val_len);
 			n_ext++;
 		}
