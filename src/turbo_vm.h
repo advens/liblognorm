@@ -59,7 +59,37 @@ typedef struct {
 	const struct ln_rw_tab *rw_tabs; /**< JSON rewrite tables. OP_FIELD_JSON
 					  * aux is a 1-based index, 0 = none. */
 	uint32_t          n_rw_tabs;
+	const struct ln_str_spec *str_specs; /**< OP_FIELD_STRING aux indexes it */
+	uint32_t          n_str_specs;
 } ln_program_t;
+
+/* One byte class for the string scan: stop[c] is nonzero for a byte the
+ * scan must look at (end quote, space, backslash, a byte not permitted).
+ * When simd is set, lo/hi hold the same class as shufti tables: c is a
+ * byte to skip when (lo[c & 15] & hi[c >> 4]) != 0. */
+struct ln_str_cls {
+	uint8_t lo[16];
+	uint8_t hi[16];
+	uint8_t simd;
+	uint8_t stop[256];
+};
+
+/* A string field compiled from its options (parser.c ln_string_opts). */
+struct ln_str_spec {
+	uint8_t quote_mode;	/* 0 auto, 1 none, 2 required */
+	uint8_t esc_backslash;
+	uint8_t esc_double;
+	uint8_t lazy;
+	uint8_t dash_is_empty;
+	uint8_t qchar_begin;
+	uint8_t qchar_end;
+	uint8_t plain;		/* unquoted value ends at the first space or at
+				 * the end, every byte permitted, no dashIsEmpty */
+	uint8_t permitted[256];
+	struct ln_str_cls unquoted;
+	struct ln_str_cls quoted;
+};
+
 
 /*============================================================================
  * Field Context (for ".." substitution)

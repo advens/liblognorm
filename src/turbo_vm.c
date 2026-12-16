@@ -97,6 +97,7 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_REPEAT:         return "REPEAT";
 	case OP_FIELD_REGEX:    return "FIELD_REGEX";
 	case OP_FIELD_NAME_VALUE: return "FIELD_NAME_VALUE";
+	case OP_FIELD_STRING:   return "FIELD_STRING";
 	case OP_SKIP_SPACE:     return "SKIP_SPACE";
 	case OP_SKIP_SPACE1:    return "SKIP_SPACE1";
 	case OP_SKIP_N:         return "SKIP_N";
@@ -250,6 +251,7 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_CTX_PUSH:
 	case OP_CTX_NEST:
 	case OP_FIELD_WORD:
+	case OP_FIELD_STRING:
 	case OP_FIELD_INT:
 	case OP_FIELD_UINT:
 	case OP_FIELD_FLOAT:
@@ -1347,6 +1349,240 @@ vm_add_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 
 	/* Direct add - name pointer is stable (from instruction or arena) */
 	return ln_fast_add_string_static(vm->result, full_name, name_len, val, len) == 0;
+}
+
+/*
+ * string field. The scan skips every byte its class does not stop on, 16
+ * at a time when the class fits shufti tables, and runs the standard
+ * parser's per-byte rules only on the bytes it stops on: the end quote, a
+ * backslash, a space outside quotes and a byte matching.permitted refuses.
+ */
+static inline size_t
+str_skip(const char *p, size_t n, const struct ln_str_cls *c)
+{
+	size_t i = 0;
+
+#if defined(LN_SIMD_NEON)
+	if (c->simd) {
+		const uint8x16_t lo = vld1q_u8(c->lo);
+		const uint8x16_t hi = vld1q_u8(c->hi);
+		const uint8x16_t nib = vdupq_n_u8(0x0f);
+
+		while (i + 16 <= n) {
+			const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+			const uint8x16_t go = vtstq_u8(
+				vqtbl1q_u8(lo, vandq_u8(v, nib)),
+				vqtbl1q_u8(hi, vshrq_n_u8(v, 4)));
+			const uint64_t stop = ~vget_lane_u64(vreinterpret_u64_u8(
+				vshrn_n_u16(vreinterpretq_u16_u8(go), 4)), 0);
+
+			if (stop != 0)
+				return i + ((size_t)__builtin_ctzll(stop) >> 2);
+			i += 16;
+		}
+	}
+#elif defined(LN_SIMD_SSE42)
+	if (c->simd) {
+		const __m128i lo = _mm_loadu_si128((const __m128i *)(const void *)c->lo);
+		const __m128i hi = _mm_loadu_si128((const __m128i *)(const void *)c->hi);
+		const __m128i nib = _mm_set1_epi8(0x0f);
+		const __m128i zero = _mm_setzero_si128();
+
+		while (i + 16 <= n) {
+			const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+			const __m128i go = _mm_and_si128(
+				_mm_shuffle_epi8(lo, _mm_and_si128(v, nib)),
+				_mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(v, 4), nib)));
+			const unsigned stop = (unsigned)_mm_movemask_epi8(
+				_mm_cmpeq_epi8(go, zero));
+
+			if (stop != 0)
+				return i + (size_t)__builtin_ctz(stop);
+			i += 16;
+		}
+	}
+#endif
+	while (i < n && !c->stop[(unsigned char)p[i]])
+		i++;
+	return i;
+}
+
+/* Undo the escapes the scan found, as the standard parser does on its copy:
+ * drop each backslash and the first of each doubled end quote. The copy
+ * stops at a NUL byte, like the strndup() there. */
+static const char *
+str_unescape(ln_vm_t *vm, const struct ln_str_spec *sp, const char *v,
+	     size_t len, size_t *out_len)
+{
+	char *const d = (char *)ln_arena_alloc(vm->arena, len + 1);
+	size_t j, o = 0;
+
+	if (d == NULL)
+		return NULL;
+	len = strnlen(v, len);
+	for (j = 0; j < len; j++) {
+		const char c = v[j];
+
+		if ((sp->esc_double && c == (char)sp->qchar_end && j + 1 < len
+		     && v[j + 1] == (char)sp->qchar_end)
+		    || (sp->esc_backslash && c == '\\')) {
+			if (++j == len)
+				break;
+		}
+		d[o++] = v[j];
+	}
+	d[o] = '\0';
+	*out_len = o;
+	return d;
+}
+
+/* Offset of the first byte equal to a or b, or n. */
+static ALWAYS_INLINE size_t
+str_find2(const char *p, size_t n, char a, char b)
+{
+	size_t i = 0;
+
+#if defined(LN_SIMD_NEON)
+	const uint8x16_t av = vdupq_n_u8((uint8_t)a);
+	const uint8x16_t bv = vdupq_n_u8((uint8_t)b);
+
+	while (i + 16 <= n) {
+		const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+		const uint8x16_t m = vorrq_u8(vceqq_u8(v, av), vceqq_u8(v, bv));
+		const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+			vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+
+		if (bits != 0)
+			return i + ((size_t)__builtin_ctzll(bits) >> 2);
+		i += 16;
+	}
+#elif defined(LN_SIMD_SSE42)
+	const __m128i av = _mm_set1_epi8(a);
+	const __m128i bv = _mm_set1_epi8(b);
+
+	while (i + 16 <= n) {
+		const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+		const unsigned m = (unsigned)_mm_movemask_epi8(_mm_or_si128(
+			_mm_cmpeq_epi8(v, av), _mm_cmpeq_epi8(v, bv)));
+
+		if (m != 0)
+			return i + (size_t)__builtin_ctz(m);
+		i += 16;
+	}
+#endif
+	while (i < n && p[i] != a && p[i] != b)
+		i++;
+	return i;
+}
+
+/* Inline path of OP_FIELD_STRING (see LN_INSTR_F_STR_PLAIN). Returns the
+ * bytes consumed and sets *voff and *vlen to the value, or returns 0 when
+ * the full rules must decide. */
+static ALWAYS_INLINE size_t
+str_plain_len(const ln_instr_t *inst, const char *p, size_t n,
+	      size_t *voff, size_t *vlen)
+{
+	const char bs = (inst->flags & LN_INSTR_F_STR_BS) ? '\\' : ' ';
+	size_t k;
+
+	if (!(inst->flags & LN_INSTR_F_STR_PLAIN) || n == 0)
+		return 0;
+	if (!(inst->flags & LN_INSTR_F_STR_NOQUOTE)
+	    && p[0] == (char)inst->data.bytes[LN_STR_QBEGIN]) {
+		const char qe = (char)inst->data.bytes[LN_STR_QEND];
+
+		k = 1 + (bs == ' ' ? ln_simd_find_char(p + 1, n - 1, qe)
+			 : str_find2(p + 1, n - 1, qe, bs));
+		if (k >= n || p[k] != qe || (k + 1 < n && p[k + 1] != ' '))
+			return 0;
+		*voff = 1;
+		*vlen = k - 1;
+		return k + 1;
+	}
+	k = bs == ' ' ? ln_simd_find_char(p, n, ' ') : str_find2(p, n, ' ', bs);
+	if (k == 0 || (k != n && p[k] != ' '))
+		return 0;
+	*voff = 0;
+	*vlen = k;
+	return k;
+}
+
+static __attribute__((noinline)) int
+vm_field_string(ln_vm_t *vm, const ln_instr_t *inst, const char *p, size_t n,
+		size_t *consumed)
+{
+	const struct ln_str_spec *sp;
+	const struct ln_str_cls *cls;
+	const char *val;
+	size_t i = 0, parsed, vlen;
+	int quoted = 0, had_end = 0, had_esc = 0;
+
+	if (UNLIKELY(inst->aux >= vm->prog->n_str_specs))
+		return -1;
+	sp = &vm->prog->str_specs[inst->aux];
+	if (n == 0)
+		return -1;
+	if (sp->quote_mode == 2 || (sp->quote_mode == 0
+				    && (unsigned char)p[0] == sp->qchar_begin)) {
+		if ((unsigned char)p[0] != sp->qchar_begin)
+			return -1;
+		quoted = 1;
+		i = 1;
+	}
+	cls = quoted ? &sp->quoted : &sp->unquoted;
+	for (;;) {
+		unsigned char c;
+
+		i += str_skip(p + i, n - i, cls);
+		if (i >= n)
+			break;
+		c = (unsigned char)p[i];
+		if (quoted && c == sp->qchar_end) {
+			if (sp->esc_double && i + 1 < n
+			    && (unsigned char)p[i + 1] == sp->qchar_end) {
+				had_esc = 1;
+				i++;
+			} else {
+				had_end = 1;
+				break;
+			}
+		}
+		if (p[i] == '\\' && i + 1 < n && sp->esc_backslash) {
+			had_esc = 1;
+			i++;
+		}
+		if (!quoted && p[i] == ' ')
+			break;
+		if (!sp->permitted[(unsigned char)p[i]])
+			break;
+		i++;
+	}
+	if ((quoted && !had_end) || i == 0)
+		return -1;
+	if (!sp->lazy) {
+		const size_t trm = quoted ? i + 1 : i;
+
+		if (trm != n && p[trm] != ' ')
+			return -1;
+	}
+	parsed = i + (size_t)had_end;
+	*consumed = parsed;
+
+	if (sp->dash_is_empty
+	    && ((quoted && parsed == 3 && p[0] == '"' && p[1] == '-' && p[2] == '"')
+		|| (!quoted && parsed == 1 && p[0] == '-'))) {
+		vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str), p, 0);
+		return 0;
+	}
+	val = quoted ? p + 1 : p;
+	vlen = quoted ? parsed - 2 : parsed;
+	if (UNLIKELY(had_esc)) {
+		val = str_unescape(vm, sp, val, vlen, &vlen);
+		if (val == NULL)
+			return -1;
+	}
+	vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str), val, vlen);
+	return 0;
 }
 
 /* Last-wins string field. CEF extensions use json_object_object_add, which
@@ -3854,21 +4090,27 @@ vm_exec_instr(ln_vm_t *vm)
 
 	/*=== Fields ===*/
 
+	case OP_FIELD_STRING: {
+		size_t voff, vlen;
+		size_t n = str_plain_len(inst, vm->ip, remaining, &voff, &vlen);
+
+		if (n != 0)
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    vm->ip + voff, vlen);
+		else if (vm_field_string(vm, inst, vm->ip, remaining, &n) != 0)
+			return -1;
+		vm->ip += n;
+		vm->pc++;
+		return 1;
+	}
+
 	case OP_FIELD_WORD: {
 		const char *name = turbo_iname(vm, inst, inst->data.str);
 		ln_span_t span;
 
 		if (UNLIKELY(inst->aux != 0)) {
 			size_t n = 0;
-			if (inst->aux == 1) {
-				while (n < remaining) {
-					unsigned char c = (unsigned char)vm->ip[n];
-					if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-					      || (c >= 'A' && c <= 'F')))
-						break;
-					n++;
-				}
-			} else if (inst->aux == 2) {
+			if (inst->aux == 2) {
 				while (n < remaining
 				       && isalpha((unsigned char)vm->ip[n]))
 					n++;
@@ -5134,21 +5376,31 @@ ln_vm_continue(ln_vm_t *vm)
 	 * Field Extraction Opcodes
 	 *=================================================================*/
 
+	CASE(field_string) {
+		const ln_instr_t *inst = INST();
+		size_t voff, vlen;
+		size_t n = str_plain_len(inst, ip, REMAINING(), &voff, &vlen);
+
+		vm->ip = ip;
+		if (LIKELY(n != 0)) {
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    ip + voff, vlen);
+		} else if (UNLIKELY(vm_field_string(vm, inst, ip, REMAINING(), &n) != 0)) {
+			WRITEBACK();
+			BACKTRACK();
+		}
+		ip += n;
+		pc++;
+		DISPATCH();
+	}
+
 	CASE(field_word) {
 		const ln_instr_t *inst = INST();
 		ln_span_t span;
 		if (UNLIKELY(inst->aux != 0)) {
 			size_t n = 0;
 			size_t rem = REMAINING();
-			if (inst->aux == 1) {
-				while (n < rem) {
-					unsigned char c = (unsigned char)ip[n];
-					if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-					      || (c >= 'A' && c <= 'F')))
-						break;
-					n++;
-				}
-			} else if (inst->aux == 2) {
+			if (inst->aux == 2) {
 				while (n < rem && isalpha((unsigned char)ip[n]))
 					n++;
 			} else {
