@@ -343,6 +343,18 @@ CASES = [
     ("checkpoint-lea-semi-in-quotes",
      '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
      '[ desc:"a;b"; k:"c" ]'),
+    # Extra colons belong to the separator: "a:: b" is a = b.
+    ("checkpoint-lea-double-colon",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a:: b; c::: d ]'),
+    # Trailing spaces of an unquoted value are dropped; an even run of
+    # backslashes before a quote does not escape it.
+    ("checkpoint-lea-trailing-space",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a: b   ; c: d   ]'),
+    ("checkpoint-lea-even-backslashes",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a:"x\\\\"; c: d ]'),
 
     # string-to: the delimiter is a STRING, not a character. The anchored
     # shape below passes even when the delimiter is ignored, because the
