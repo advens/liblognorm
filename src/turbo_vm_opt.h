@@ -108,6 +108,7 @@
 		/* Tags (0x50-0x52) */ \
 		LN_DISPATCH_SLOT(OP_TAG, op_tag), \
 		LN_DISPATCH_SLOT(OP_RULE_ID, op_rule_id), \
+		LN_DISPATCH_SLOT(OP_FIELD_XF, op_field_xf), \
 		LN_DISPATCH_SLOT(OP_STATIC_FIELD, op_static_field), \
 		/* Field Context (0x58-0x5B) */ \
 		LN_DISPATCH_SLOT(OP_CTX_PUSH, op_ctx_push), \

@@ -109,6 +109,7 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_SKIP_LINE:      return "SKIP_LINE";
 	case OP_TAG:            return "TAG";
 	case OP_RULE_ID:        return "RULE_ID";
+	case OP_FIELD_XF:       return "FIELD_XF";
 	case OP_STATIC_FIELD:   return "STATIC_FIELD";
 	case OP_CTX_PUSH:       return "CTX_PUSH";
 	case OP_CTX_POP:        return "CTX_POP";
@@ -251,6 +252,7 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_MATCH:
 	case OP_TAG:
 	case OP_RULE_ID:
+	case OP_FIELD_XF:
 	case OP_CTX_PUSH:
 	case OP_CTX_NEST:
 	case OP_KEEP_LAST:
@@ -1171,6 +1173,45 @@ vm_xf_value(ln_vm_t *vm, unsigned xf, const char *val, size_t len,
 		return val;
 	*out_len = n;
 	return buf;
+}
+
+/* "decode" on a field: transform the string the previous parser stored.
+ * A parser that stored nothing, or stored a number or an object, leaves
+ * the last field alone; so does a value that does not decode. */
+static void
+vm_field_xf(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	ln_fast_field_t *f;
+	const char *name, *val, *out;
+	uint16_t nlen;
+	size_t len, n;
+	uint8_t flags;
+
+	if (r == NULL || r->n_fields == 0)
+		return;
+	f = &r->fields[r->n_fields - 1];
+	if (f->type == LN_FTYPE_STRING_INLINE) {
+		val = f->v.inl;
+		len = strnlen(f->v.inl, LN_FAST_INLINE_SIZE);
+	} else if (f->type == LN_FTYPE_STRING
+		   && !(f->flags & LN_FFIELD_RAW_JSON)) {
+		val = f->v.str.ptr;
+		len = f->v.str.len;
+	} else {
+		return;
+	}
+	name = vm_build_field_name(vm, turbo_iname(vm, inst, inst->data.str),
+				   &nlen);
+	if (name == NULL || f->name_len != nlen
+	    || memcmp(f->name, name, nlen) != 0)
+		return;
+	out = vm_xf_value(vm, inst->aux, val, len, &n);
+	if (out == NULL || out == val)
+		return;
+	flags = f->flags;
+	ln_fast_store_string(f, f->name, f->name_len, out, (uint32_t)n);
+	f->flags = flags;
 }
 
 /* Store one value under its rewrite destination: a CEF header field or
@@ -5069,6 +5110,11 @@ vm_exec_instr(ln_vm_t *vm)
 		return 1;
 	}
 
+	case OP_FIELD_XF:
+		vm_field_xf(vm, inst);
+		vm->pc++;
+		return 1;
+
 	case OP_STATIC_FIELD: {
 		/* Add a pre-baked key=value field from compile-time annotation resolution.
 		 * key is in data.kv.key (null-terminated), key length in aux.
@@ -6538,6 +6584,12 @@ ln_vm_continue(ln_vm_t *vm)
 		if (vm->result && inst->data.str[0]) {
 			ln_fast_set_rule_id(vm->result, inst->data.str);
 		}
+		pc++;
+		DISPATCH();
+	}
+
+	CASE(field_xf) {
+		vm_field_xf(vm, INST());
 		pc++;
 		DISPATCH();
 	}

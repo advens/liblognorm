@@ -87,6 +87,7 @@ struct ln_parser_s {
 	const char *name;	/**< field name */
 	const char *conf;	/**< configuration as printable json for comparison reasons */
 	int rebound;		/**< binds a name its rule binds more than once */
+	uint8_t xf;		/**< LN_XF_* transforms of a string value ("decode") */
 };
 
 struct ln_parser_info {

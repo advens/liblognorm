@@ -1207,6 +1207,19 @@ emit_parser_body(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 			comp->turbo->code[pc].aux = LN_DATE_AUX_RFC5424;
 	}
 
+	/* "decode": transform the value the field just stored. */
+	if (prs->xf) {
+		ln_instr_t xf = {0};
+
+		xf.op = OP_FIELD_XF;
+		xf.aux = prs->xf;
+		if (store_field_name(comp, &xf, xf.data.str, sizeof(xf.data.str),
+				     fname, strlen(fname)) != 0)
+			return -1;
+		if (emit(comp, &xf) == UINT32_MAX)
+			return -1;
+	}
+
 	return 0;
 }
 
