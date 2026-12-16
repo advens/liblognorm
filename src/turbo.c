@@ -1353,7 +1353,9 @@ validate_strpool_refs(compiler_t *comp)
 
 		if (turbo->strpool == NULL) {
 			/* No pool: no instruction may claim to reference one. */
-			if ((in->flags & (LN_INSTR_F_NAME_POOL | LN_INSTR_F_KV_POOL))
+			if ((in->flags & LN_INSTR_F_NAME_POOL)
+			    || (in->op == OP_STATIC_FIELD
+				&& (in->flags & LN_INSTR_F_KV_POOL))
 			    || in->op == OP_FIELD_STR_TO
 			    || in->op == OP_LITERAL_EXT)
 				return -1;
@@ -1366,7 +1368,8 @@ validate_strpool_refs(compiler_t *comp)
 			memcpy(&off, in->data.str, sizeof(off));
 			CHK_POOL(off, 0, "pooled field name");
 		}
-		if (in->flags & LN_INSTR_F_KV_POOL) {
+		if (in->op == OP_STATIC_FIELD
+		    && (in->flags & LN_INSTR_F_KV_POOL)) {
 			CHK_POOL(in->data.kv_pool.key_off, in->aux, "static field key");
 			CHK_POOL(in->data.kv_pool.val_off, in->data.kv_pool.val_len,
 				 "static field value");

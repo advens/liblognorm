@@ -45,6 +45,9 @@
 #include "liblognorm.h"
 #include "lognorm.h"
 #include "enc.h"
+#ifdef ENABLE_TURBO
+#include "lognorm-turbo.h"
+#endif
 
 /* we need to turn off this warning, as it also comes up in C99 mode, which
  * we use.
@@ -570,6 +573,15 @@ int main(int argc, char *argv[])
 			exit(1);
 		}
 	}
+
+#ifdef ENABLE_TURBO
+	/* Strict mode is for checking TurboVM itself: say when the rulebase
+	 * did not compile, since every line then goes to the standard parser. */
+	if((ln_getCtxOpts(ctx) & LN_CTXOPT_TURBO_STRICT)
+	   && !ln_turbo_is_available(ctx))
+		fprintf(stderr, "turbo: rulebase not compiled, "
+			"using the standard parser\n");
+#endif
 
 	if(verbose > 0)
 		fprintf(stderr, "number of tree nodes: %d\n", ctx->nNodes);
