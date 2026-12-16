@@ -324,6 +324,21 @@ CASES = [
      "the_quick_brown_fox_jumps_over_the_lazy_dog_and_then_some_more %f:word%",
      "the_quick_brown_fox_jumps_over_the_lazy_dog_and_then_some_more hello"),
 
+    # repeat: parser-sub loops while while-sub matches. The result is a JSON
+    # array, or the "." inner name unwraps to an array of scalars.
+    # A repeat inside a custom type: iteration names are relative to the
+    # iteration, and a custom type in the body nests its fields.
+    ("repeat-in-type-dot",    "%x:@t%",                     "a 1, 2",
+     ['type=@t:a %{"name":"n","type":"repeat","parser":{"type":"number","name":"."},'
+      '"while":{"type":"literal","text":", "}}%']),
+    ("repeat-in-type-named",  "%x:@t% z",                   "a 1, 2 z",
+     ['type=@t:a %{"name":"n","type":"repeat","parser":[{"type":"number","name":"v"}],'
+      '"while":{"type":"literal","text":", "}}%']),
+    ("repeat-body-type",      "%x:@t% z",                   "a 1:2, 3:4 z",
+     ["type=@u:%k:number%",
+      'type=@t:a %{"name":"n","type":"repeat","parser":[{"type":"number","name":"v"},'
+      '{"type":"literal","text":":"},{"type":"@u","name":"w"}],'
+      '"while":{"type":"literal","text":", "}}%']),
     ("repeat-numbers",
      'a %{"name":"numbers","type":"repeat","parser":{"name":"n","type":"number"},'
      '"while":{"type":"literal","text":", "}}% b %w:word%',

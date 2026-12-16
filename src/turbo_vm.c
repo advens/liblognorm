@@ -717,6 +717,7 @@ vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
 	 * the scalar with a nested object.
 	 */
 	if (!discard && name != NULL && name[0] != '\0'
+	    && !(name[0] == '.' && name[1] == '\0')
 	    && vm->result != NULL && vm->result->n_fields != 0) {
 		size_t nl = strlen(name);
 		if (nl <= UINT16_MAX
@@ -4593,6 +4594,36 @@ ln_turbo_field_json(const ln_fast_field_t *f)
 	return vm_field_json(f);
 }
 
+/*
+ * Add a field of a repeat iteration to its object. A dotted name comes from
+ * a custom type inside the repeat body (w.k for %w:@u% with %k:...%), and is
+ * nested the way the top-level result nests it. A name with an empty
+ * segment is stored as one key. Takes ownership of val on success.
+ */
+static int
+vm_pack_add(json_object *obj, char *key, json_object *val)
+{
+	char *dot = strchr(key, '.');
+
+	while (dot != NULL && dot != key && dot[1] != '\0' && dot[1] != '.') {
+		json_object *child = NULL;
+
+		*dot = '\0';
+		if (!json_object_object_get_ex(obj, key, &child)
+		    || !json_object_is_type(child, json_type_object)) {
+			child = json_object_new_object();
+			if (child == NULL)
+				return -1;
+			json_object_object_add(obj, key, child);
+		}
+		obj = child;
+		key = dot + 1;
+		dot = strchr(key, '.');
+	}
+	json_object_object_add(obj, key, val);
+	return 0;
+}
+
 static json_object *
 vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 {
@@ -4605,7 +4636,6 @@ vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 	for (i = n0; i < res->n_fields; i++) {
 		const ln_fast_field_t *f = &res->fields[i];
 		json_object *val;
-		const char *key;
 		char keybuf[256];
 
 		if (f->name == NULL || f->name_len == 0)
@@ -4620,9 +4650,15 @@ vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 			continue;
 		memcpy(keybuf, f->name, f->name_len);
 		keybuf[f->name_len] = '\0';
-		key = keybuf;
 		val = vm_field_json(f);
-		json_object_object_add(obj, key, val);
+		if (vm_pack_add(obj, keybuf, val) != 0) {
+			if (val != NULL)
+				json_object_put(val);
+			json_object_put(obj);
+			if (dot_val != NULL)
+				json_object_put(dot_val);
+			return NULL;
+		}
 	}
 	if (dot_val != NULL) {
 		json_object_put(obj);
