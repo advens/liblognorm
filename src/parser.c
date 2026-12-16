@@ -1334,7 +1334,7 @@ PARSER_Parse(HexNumber)
 	assert(parsed != NULL);
 	c = npb->str;
 
-	if(c[i] != '0' || c[i+1] != 'x')
+	if(i + 2 > npb->strLen || c[i] != '0' || c[i+1] != 'x')
 		goto done;
 
 	uint64_t val = 0;
@@ -1346,7 +1346,7 @@ PARSER_Parse(HexNumber)
 		else
 			val += digit - '0';
 	}
-	if (i == *offs || !isspace(c[i]))
+	if (i == *offs + 2 || i >= npb->strLen || !isspace(c[i]))
 		goto done;
 	if(maxval > 0 && val > maxval) {
 		LN_DBGPRINTF(npb->ctx, "hexnumber parser: val too large (max %" PRIu64
@@ -4281,8 +4281,7 @@ PARSER_Construct(Repeat)
 		} else if(!strcasecmp(key, "option.failOnDuplicate")) {
 			data->failOnDuplicate = json_object_get_boolean(val);
 		} else {
-			ln_errprintf(ctx, 0, "invalid param for hexnumber: %s",
-				 json_object_to_json_string(val));
+			ln_errprintf(ctx, 0, "invalid param for repeat: %s", key);
 		}
 		json_object_iter_next(&it);
 	}
@@ -4536,6 +4535,23 @@ done:
 	return r;
 }
 
+void
+ln_v2_stringOpts(const void *const pdata, struct ln_string_opts *const opts)
+{
+	const struct data_String *const data = (const struct data_String *)pdata;
+
+	opts->quote_mode = (int)data->quoteMode;
+	opts->esc_backslash = data->flags.esc_md == ST_ESC_BACKSLASH
+		|| data->flags.esc_md == ST_ESC_BOTH;
+	opts->esc_double = data->flags.esc_md == ST_ESC_DOUBLE
+		|| data->flags.esc_md == ST_ESC_BOTH;
+	opts->lazy = data->matching == ST_MATCH_LAZY;
+	opts->dash_is_empty = data->dashIsEmpty;
+	opts->qchar_begin = (unsigned char)data->qchar_begin;
+	opts->qchar_end = (unsigned char)data->qchar_end;
+	opts->permitted = data->perm_chars;
+}
+
 PARSER_Construct(String)
 {
 	int r = 0;
@@ -4627,8 +4643,7 @@ PARSER_Construct(String)
 		} else if(!strcasecmp(key, "option.dashIsEmpty")) {
 			data->dashIsEmpty = json_object_get_boolean(val);
 		} else {
-			ln_errprintf(ctx, 0, "invalid param for hexnumber: %s",
-				 json_object_to_json_string(val));
+			ln_errprintf(ctx, 0, "invalid param for string: %s", key);
 		}
 		json_object_iter_next(&it);
 	}
