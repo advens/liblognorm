@@ -1452,6 +1452,41 @@ parse_kernel_timestamp(const char *c, size_t len, size_t *out_len)
 	return 0;
 }
 
+/* a[0..n) == b[0..n) for an inline literal (n <= LN_INSTR_MAX_INLINE).
+ * Loads of 8, 4 or 1 bytes that may overlap and never leave either
+ * buffer; most literals are a few bytes, where a call to memcmp() costs
+ * more than the compare. */
+static ALWAYS_INLINE bool
+lit_eq(const char *a, const char *b, size_t n)
+{
+	uint64_t x, y;
+	uint32_t u, v;
+	size_t i;
+
+	if (n >= 8) {
+		for (i = 0; i + 8 < n; i += 8) {
+			memcpy(&x, a + i, 8);
+			memcpy(&y, b + i, 8);
+			if (x != y)
+				return false;
+		}
+		memcpy(&x, a + n - 8, 8);
+		memcpy(&y, b + n - 8, 8);
+		return x == y;
+	}
+	if (n >= 4) {
+		memcpy(&u, a, 4);
+		memcpy(&v, b, 4);
+		x = u ^ v;
+		memcpy(&u, a + n - 4, 4);
+		memcpy(&v, b + n - 4, 4);
+		return (x | (u ^ v)) == 0;
+	}
+	if (n == 0)
+		return true;
+	return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+
 static inline bool
 vm_add_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 {
@@ -4687,7 +4722,7 @@ vm_exec_instr(ln_vm_t *vm)
 		/* Bound inline compare to the 60-byte union (security audit #6b). */
 		if (len > LN_INSTR_MAX_INLINE) return -1;
 		if (remaining < len) return -1;
-		if (memcmp(vm->ip, inst->data.str, len) != 0) return -1;
+		if (!lit_eq(vm->ip, inst->data.str, len)) return -1;
 		vm->ip += len;
 		vm->pc++;
 		return 1;
@@ -5973,7 +6008,7 @@ ln_vm_continue(ln_vm_t *vm)
 			WRITEBACK();
 			BACKTRACK();
 		}
-		if (UNLIKELY(memcmp(ip, inst->data.str, len) != 0)) {
+		if (UNLIKELY(!lit_eq(ip, inst->data.str, len))) {
 			WRITEBACK();
 			BACKTRACK();
 		}
