@@ -139,15 +139,66 @@ ln_opcode_name(ln_opcode_t op)
  *
  * @return 0 and *out_len = value length on success, -1 on no match.
  */
-static inline int
+static __attribute__((noinline)) int
 parse_string_to(const char *ip, size_t rem, const char *delim, size_t dlen,
 				size_t *out_len)
 {
-	size_t i;
+	size_t i = 1, last;
 
 	if (dlen < 2 || rem <= dlen) return -1;
+	last = rem - dlen;	/* last offset the delimiter can start at */
 
-	for (i = 1; i + dlen <= rem; i++) {
+	/* 16 candidate offsets at a time: keep those where both the first and
+	 * the last delimiter byte match, then compare the bytes between. */
+#if defined(LN_SIMD_NEON)
+	{
+		const uint8x16_t f = vdupq_n_u8((uint8_t)delim[0]);
+		const uint8x16_t l = vdupq_n_u8((uint8_t)delim[dlen - 1]);
+
+		for (; i + 15 <= last; i += 16) {
+			const uint8x16_t m = vandq_u8(
+				vceqq_u8(vld1q_u8((const uint8_t *)ip + i), f),
+				vceqq_u8(vld1q_u8((const uint8_t *)ip + i + dlen - 1), l));
+			uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+				vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0)
+				& 0x8888888888888888ULL;
+
+			while (bits != 0) {
+				const size_t k = (size_t)__builtin_ctzll(bits) >> 2;
+
+				if (memcmp(ip + i + k + 1, delim + 1, dlen - 2) == 0) {
+					*out_len = i + k;
+					return 0;
+				}
+				bits &= bits - 1;
+			}
+		}
+	}
+#elif defined(LN_SIMD_SSE42)
+	{
+		const __m128i f = _mm_set1_epi8(delim[0]);
+		const __m128i l = _mm_set1_epi8(delim[dlen - 1]);
+
+		for (; i + 15 <= last; i += 16) {
+			unsigned bits = (unsigned)_mm_movemask_epi8(_mm_and_si128(
+				_mm_cmpeq_epi8(_mm_loadu_si128(
+					(const __m128i *)(const void *)(ip + i)), f),
+				_mm_cmpeq_epi8(_mm_loadu_si128(
+					(const __m128i *)(const void *)(ip + i + dlen - 1)), l)));
+
+			while (bits != 0) {
+				const size_t k = (size_t)__builtin_ctz(bits);
+
+				if (memcmp(ip + i + k + 1, delim + 1, dlen - 2) == 0) {
+					*out_len = i + k;
+					return 0;
+				}
+				bits &= bits - 1;
+			}
+		}
+	}
+#endif
+	for (; i <= last; i++) {
 		if (ip[i] == delim[0] && memcmp(ip + i, delim, dlen) == 0) {
 			*out_len = i;
 			return 0;
