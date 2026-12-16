@@ -1671,34 +1671,24 @@ parse_float(const char *buf, size_t len, size_t *out_len)
 	return 0;
 }
 
+/* hexnumber, as the standard parser reads it: "0x" (lower case), any
+ * number of hex digits, and a whitespace character right after them, which
+ * is not consumed. The value wraps like the standard parser's. */
 static inline int
 parse_hex(const char *buf, size_t len, int64_t *value, size_t *out_len)
 {
 	size_t i;
-	uint64_t val;
-	int ndigits;
+	uint64_t val = 0;
 
-	if (len < 3) return -1;
-	if (buf[0] != '0' || (buf[1] != 'x' && buf[1] != 'X')) return -1;
+	if (len < 2 || buf[0] != '0' || buf[1] != 'x') return -1;
 
-	i = 2;
-	val = 0;
-	ndigits = 0;
+	for (i = 2; i < len && isxdigit((unsigned char)buf[i]); i++) {
+		const unsigned char c = (unsigned char)buf[i];
 
-	while (i < len && isxdigit((unsigned char)buf[i])) {
-		char c;
-		int digit;
-		ndigits++;
-		if (ndigits > 16) return -1;  /* overflow: >16 hex digits exceeds uint64_t */
-		c = buf[i];
-		if (c >= '0' && c <= '9') digit = c - '0';
-		else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-		else digit = c - 'A' + 10;
-		val = val * 16 + digit;
-		i++;
+		val = val * 16
+		    + (uint64_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
 	}
-
-	if (i == 2) return -1;
+	if (i == 2 || i >= len || !isspace((unsigned char)buf[i])) return -1;
 	*value = (int64_t)val;
 	*out_len = i;
 	return 0;
@@ -1865,34 +1855,253 @@ vm_cisco_iface(ln_vm_t *vm, const char *ctx_name)
 	return 1;
 }
 
-static inline int
-parse_ipv6(const char *buf, size_t len, size_t *out_len)
+static const uint8_t ipv6_hex[256] = {
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,
+	0,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+};
+
+/* End of the hex block at i: up to four hex digits. */
+static inline size_t
+ipv6_block(const char *buf, size_t len, size_t i)
+{
+	const size_t lim = (len - i < 4) ? len : i + 4;
+
+	while (i < lim && ipv6_hex[(unsigned char)buf[i]])
+		i++;
+	return i;
+}
+
+/* RFC 4291 section 2.2 text form, same acceptance as the standard
+ * ipv6 parser: up to eight blocks, one "::", an optional trailing
+ * dotted IPv4 part, no dangling single ':'. */
+static int
+parse_ipv6_exact(const char *buf, size_t len, size_t *out_len)
 {
 	size_t i = 0;
+	size_t begin_block = 0;
+	int n_blocks = 0;
+	int had_abbrev = 0;
+	int j;
 
-	/* Walker refuses unless two bytes remain, then may consume one
-	 * hex nibble ("c" in "client..."). Consumed length 1 is valid. */
-	if (len < 2) return -1;
-	while (i < len) {
-		if (isxdigit((unsigned char)buf[i])) {
-			i++;
-		} else if (buf[i] == ':') {
-			/* Walker accepts a colon at offset 0 only as "::".
-			 * "::1" and "::ffff:a.b.c.d" start that way. */
-			if (i == 0 && buf[1] != ':')
-				break;
-			i++;
-		} else if (buf[i] == '.' && i >= 2) {
-			while (i < len && (myisdigit(buf[i]) || buf[i] == '.'))
-				i++;
-			break;
-		} else {
-			break;
+	if (len < 2)
+		return -1;
+	if (!(ipv6_hex[(unsigned char)buf[0]] || (buf[0] == ':' && buf[1] == ':')))
+		return -1;
+
+	for (j = 0; j < 9; ++j) {
+		begin_block = i;
+		i = ipv6_block(buf, len, i);
+		n_blocks++;
+		if (i == len)
+			goto chk_ok;
+		if (buf[i] == '.') {
+			size_t v4;
+
+			--n_blocks;
+			if (begin_block == 0)
+				return -1;
+			if (parse_ipv4(buf + begin_block, len - begin_block, &v4) != 0)
+				return -1;
+			i = begin_block + v4;
+			goto chk_ok;
+		}
+		if (buf[i] != ':')
+			goto chk_ok;
+		if (n_blocks == 8)
+			goto chk_ok;
+		i++;
+		if (i == len)
+			goto chk_ok;
+		if (buf[i] == ':') {
+			if (had_abbrev)
+				return -1;
+			had_abbrev = 1;
+			if (++i == len)
+				goto chk_ok;
 		}
 	}
-	if (i == 0) return -1;
+
+chk_ok:
+	if (n_blocks > 8)
+		return -1;
+	if (had_abbrev && n_blocks >= 8)
+		return -1;
+	if (buf[i - 1] == ':' && buf[i - 2] != ':')
+		return -1;
 	*out_len = i;
 	return 0;
+}
+
+/*
+ * Common case in at most 32 bytes: the address is followed by another byte
+ * within the window, it has no block longer than four digits, no ":::", at
+ * most one "::" and fewer than eight blocks. Then the standard parser ends
+ * it at the first byte that is not a hex digit or ':' (or at the end of a
+ * trailing dotted IPv4 part), and only the first and last bytes need
+ * checking. Anything else goes to the exact scan. The masks hold one bit
+ * per byte.
+ */
+#if defined(LN_SIMD_NEON)
+static ALWAYS_INLINE void
+v6_classify(const char *buf, size_t len, uint32_t *h, uint32_t *c,
+	    uint32_t *d)
+{
+	static const uint8_t w[16] = { 1, 2, 4, 8, 16, 32, 64, 128,
+				       1, 2, 4, 8, 16, 32, 64, 128 };
+	const uint8x16_t wt = vld1q_u8(w);
+	const uint8x16_t v0 = vld1q_u8((const uint8_t *)buf);
+	const uint8x16_t v1 = len >= 32 ? vld1q_u8((const uint8_t *)buf + 16)
+					: vdupq_n_u8(0);
+#define V6_HEX(v) vorrq_u8( \
+		vcltq_u8(vsubq_u8((v), vdupq_n_u8('0')), vdupq_n_u8(10)), \
+		vcltq_u8(vsubq_u8(vorrq_u8((v), vdupq_n_u8(0x20)), \
+				  vdupq_n_u8('a')), vdupq_n_u8(6)))
+	const uint8x16_t h01 = vpaddq_u8(vandq_u8(V6_HEX(v0), wt),
+					 vandq_u8(V6_HEX(v1), wt));
+	const uint8x16_t c01 = vpaddq_u8(
+		vandq_u8(vceqq_u8(v0, vdupq_n_u8(':')), wt),
+		vandq_u8(vceqq_u8(v1, vdupq_n_u8(':')), wt));
+	const uint8x16_t d01 = vpaddq_u8(
+		vandq_u8(vceqq_u8(v0, vdupq_n_u8('.')), wt),
+		vandq_u8(vceqq_u8(v1, vdupq_n_u8('.')), wt));
+#undef V6_HEX
+	const uint8x16_t hc = vpaddq_u8(h01, c01);
+	const uint8x16_t dd = vpaddq_u8(d01, d01);
+	const uint8x16_t all = vpaddq_u8(hc, dd);
+	const uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(all), 0);
+
+	*h = (uint32_t)lo;
+	*c = (uint32_t)(lo >> 32);
+	*d = (uint32_t)vgetq_lane_u64(vreinterpretq_u64_u8(all), 1);
+}
+#elif defined(LN_SIMD_SSE42)
+static ALWAYS_INLINE uint32_t
+v6_mask16(__m128i v, uint32_t *c, uint32_t *d)
+{
+	const __m128i lc = _mm_or_si128(v, _mm_set1_epi8(0x20));
+	const __m128i dg = _mm_sub_epi8(v, _mm_set1_epi8('0'));
+	const __m128i al = _mm_sub_epi8(lc, _mm_set1_epi8('a'));
+	/* unsigned x < n as min(x, n-1) == x */
+	const __m128i hx = _mm_or_si128(
+		_mm_cmpeq_epi8(_mm_min_epu8(dg, _mm_set1_epi8(9)), dg),
+		_mm_cmpeq_epi8(_mm_min_epu8(al, _mm_set1_epi8(5)), al));
+
+	*c = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(':')));
+	*d = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('.')));
+	return (uint32_t)_mm_movemask_epi8(hx);
+}
+
+static ALWAYS_INLINE void
+v6_classify(const char *buf, size_t len, uint32_t *h, uint32_t *c,
+	    uint32_t *d)
+{
+	uint32_t c1 = 0, d1 = 0, h1 = 0;
+
+	*h = v6_mask16(_mm_loadu_si128((const __m128i *)(const void *)buf), c, d);
+	if (len >= 32)
+		h1 = v6_mask16(_mm_loadu_si128(
+			(const __m128i *)(const void *)(buf + 16)), &c1, &d1);
+	*h |= h1 << 16;
+	*c |= c1 << 16;
+	*d |= d1 << 16;
+}
+#endif
+
+#if defined(LN_SIMD_NEON) || defined(LN_SIMD_SSE42)
+static ALWAYS_INLINE int
+ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
+{
+	uint32_t H, C, D, other, CC, span;
+	unsigned eb;
+
+	v6_classify(buf, len, &H, &C, &D);
+	other = ~(H | C | D);
+	if (len < 32)
+		other &= 0xFFFFu;		/* second half not loaded */
+	if (other == 0)
+		return 1;			/* longer than the window */
+	eb = (unsigned)__builtin_ctz(other);
+	span = (1u << eb) - 1;			/* eb <= 31 */
+	H &= span;
+	C &= span;
+	D &= span;
+	if (H & (H >> 1) & (H >> 2) & (H >> 3) & (H >> 4))
+		return 1;			/* block of five digits or more */
+	if (D) {
+		/* Trailing dotted IPv4: the hex blocks end at the last ':'
+		 * before the first '.', and the standard parser reads an
+		 * IPv4 address from the start of that block. */
+		const unsigned fd = (unsigned)__builtin_ctz(D);
+		const uint32_t Cp = C & ((1u << fd) - 1);
+		uint32_t CCp;
+		unsigned begin;
+		size_t v4;
+
+		if (Cp == 0) {
+			*res = -1;		/* a bare IPv4 address */
+			return 0;
+		}
+		CCp = Cp & (Cp >> 1);
+		if ((CCp & (Cp >> 2)) || (CCp & (CCp - 1)))
+			return 1;
+		if (__builtin_popcount(Cp) - __builtin_popcount(CCp) >= 7)
+			return 1;
+		if (!(H & 1) && (Cp & 3) != 3) {
+			*res = -1;
+			return 0;
+		}
+		begin = 32u - (unsigned)__builtin_clz(Cp);
+		if (parse_ipv4(buf + begin, len - begin, &v4) != 0) {
+			*res = -1;
+			return 0;
+		}
+		*out_len = begin + v4;
+		*res = 0;
+		return 0;
+	}
+	CC = C & (C >> 1);
+	if ((CC & (C >> 2)) || (CC & (CC - 1)))
+		return 1;			/* ":::" or a second "::" */
+	if (__builtin_popcount(C) - __builtin_popcount(CC) + 1 >= 8)
+		return 1;			/* block limits */
+	/* First byte: a hex digit or "::". */
+	if (!(H & 1) && (C & 3) != 3) {
+		*res = -1;
+		return 0;
+	}
+	/* No dangling single ':' at the end. */
+	if (eb >= 1 && ((C >> (eb - 1)) & 1)
+	    && !(eb >= 2 && ((C >> (eb - 2)) & 1))) {
+		*res = -1;
+		return 0;
+	}
+	*out_len = eb;
+	*res = 0;
+	return 0;
+}
+#else
+static ALWAYS_INLINE int
+ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
+{
+	(void)buf; (void)len; (void)out_len; (void)res;
+	return 1;
+}
+#endif
+
+static __attribute__((noinline)) int
+parse_ipv6(const char *buf, size_t len, size_t *out_len)
+{
+	int res;
+
+	if (len >= 16 && ipv6_fast(buf, len, out_len, &res) == 0)
+		return res;
+	return parse_ipv6_exact(buf, len, out_len);
 }
 
 static inline int
