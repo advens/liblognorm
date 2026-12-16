@@ -86,6 +86,19 @@ PARSERDEF_NO_DATA(XML);
 
 #undef PARSERDEF_NO_DATA
 
+/* Options of a string field, for engines that compile it. */
+struct ln_string_opts {
+	int quote_mode;		/* 0 auto, 1 none, 2 required */
+	int esc_backslash;	/* \x escapes */
+	int esc_double;		/* a doubled end quote escapes it */
+	int lazy;		/* matching.mode lazy */
+	int dash_is_empty;
+	unsigned char qchar_begin;
+	unsigned char qchar_end;
+	const char *permitted;	/* 256 entries, nonzero = permitted */
+};
+void ln_v2_stringOpts(const void *pdata, struct ln_string_opts *opts);
+
 #ifdef FEATURE_XML
 /* One XML document at str[offs] becomes a JSON object {rootName: ...}.
  * *parsed is the byte length through the last '>' of that span.
