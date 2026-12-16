@@ -3987,11 +3987,12 @@ PARSER_Parse(CheckpointLEA)
 		if(i+1 >= npb->strLen || npb->str[i] != ':') {
 			FAIL(LN_WRONGPARSER);
 		}
-		/* Sometimes there is multiple colons */
+		lenName = i - iName;
+		/* Sometimes there are multiple colons between key and value;
+		 * they are part of the separator, not of the key. */
 		while( i + 1 < npb->strLen && npb->str[i+1] == ':' ) {
 			i++;
 		}
-		lenName = i - iName;
 		++i; /* skip ':' */
 
 		while(i < npb->strLen && npb->str[i] == ' ') { /* skip leading SP */

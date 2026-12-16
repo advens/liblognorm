@@ -1782,9 +1782,11 @@ vm_checkpoint_lea(ln_vm_t *vm, const char *ctx_name, char term)
 			p++;
 		if (p + 1 >= end || *p != ':')
 			goto fail;
+		/* The name ends at the first colon; further colons belong to
+		 * the separator ("a:: b" is a = b). */
+		name_len = (size_t)(p - name_start);
 		while (p + 1 < end && p[1] == ':')
 			p++;
-		name_len = (size_t)(p - name_start);
 		p++;
 
 		while (p < end && *p == ' ')
