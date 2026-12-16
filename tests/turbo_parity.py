@@ -211,6 +211,13 @@ CASES = [
     ("cef",                   "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|src=1.2.3.4"),
     ("cef-dup-src",           "%f:cef%",
      "CEF:0|V|P|1.0|100|n|5|src=192.0.2.1 msg=hello src=192.0.2.9"),
+    # Severity ends with '|' like the other header fields, and a record
+    # without extensions still carries an empty Extensions object.
+    ("cef-no-severity-pipe",  "%f:cef%",                    "CEF:0|V|P|1|2|n|"),
+    ("cef-no-last-pipe",      "%f:cef%",                    "CEF:0|V|P|1|2|n|5"),
+    ("cef-no-extensions",     "%f:cef%",                    "CEF:0|V|P|1|2|n|5|"),
+    ("cef-no-extensions-root", "%.:cef%",                   "CEF:0|V|P|1|2|n|5|"),
+    ("cef-empty-severity",    "%f:cef%",                    "CEF:0|V|P|1|2|n||"),
     # A trailing unescaped '=' after an escaped backslash is a pair delimiter.
     ("cef-trail-eq",          "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|data=abc\\\\="),
     ("cef-trail-eq-next",     "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|data=abc\\\\= next=1"),
