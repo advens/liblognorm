@@ -3026,10 +3026,20 @@ json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	if (c->vm->result == NULL) return;
 	took = json_take_key(c, &key, &klen, &lower);
 	if (took <= 0) return;
-	val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
-	if (!val) return;
-	if (lower)
-		json_ascii_lower((char *)val, vlen);
+	if (!lower && raw_len < LN_FAST_INLINE_SIZE
+	    && memchr(raw, '\\', raw_len) == NULL) {
+		/* The store copies a short value into the field, so the input
+		 * span needs no arena copy first. A longer value keeps one: the
+		 * field points at it, and the buffer may not outlive the call
+		 * (XML is parsed from a rendered string). */
+		val = raw;
+		vlen = raw_len;
+	} else {
+		val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
+		if (!val) return;
+		if (lower)
+			json_ascii_lower((char *)val, vlen);
+	}
 	if (c->map != NULL) {
 		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
 
