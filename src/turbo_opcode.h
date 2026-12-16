@@ -97,6 +97,9 @@ typedef enum {
 	OP_STATIC_FIELD = 0x52,  /**< Add static key=value field from annotation.
 							  *   Layout: data.kv.key[30] + data.kv.val[30],
 							  *   aux = key length. Value is null-terminated. */
+	OP_FIELD_XF     = 0x53,  /**< Apply the LN_XF_* transforms in aux to
+							  *   the string field the previous parser
+							  *   stored, when its name is data.str. */
 	
 	/*=== Field Context (0x58-0x5F) - for ".." substitution ===*/
 	OP_CTX_PUSH     = 0x58,  /**< Push field name context for custom types */

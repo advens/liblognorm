@@ -25,6 +25,8 @@
 #include "annot.h"
 #include "internal.h"
 #include "parser.h"
+#include "rewrite.h"
+#include "transform.h"
 #include "helpers.h"
 #ifdef ENABLE_TURBO
 #include "turbo.h"
@@ -205,6 +207,42 @@ ln_pdagClearVisited(ln_ctx ctx)
  * contain many parser instances.
  * @return parser node ptr or NULL (on error)
  */
+/* "decode": "mime", "mime|lower", ...: transforms of the string value a
+ * named field stores. A custom type and "." store an object, "-" stores
+ * nothing, so they take no transform. */
+static int
+pdagParseDecode(ln_ctx ctx, json_object *const json, const prsid_t prsid,
+	const char *const name, uint8_t *const xf)
+{
+	const char *s, *err = NULL;
+	size_t i = 0, len;
+
+	if(!json_object_is_type(json, json_type_string)) {
+		ln_errprintf(ctx, 0, "decode: expects a string such as \"mime\"");
+		return -1;
+	}
+	if(prsid == PRS_CUSTOM_TYPE || name == NULL || !strcmp(name, ".")) {
+		ln_errprintf(ctx, 0, "decode: only a named field of a built-in "
+			"type can be decoded");
+		return -1;
+	}
+	s = json_object_get_string(json);
+	len = strlen(s);
+	while(i <= len) {
+		size_t e = i;
+
+		while(e < len && s[e] != '|')
+			++e;
+		if(ln_xf_add(xf, s + i, e - i, &err) != 0) {
+			ln_errprintf(ctx, 0, "decode: %s: '%.*s'", err,
+				(int)(e - i), s + i);
+			return -1;
+		}
+		i = e + 1;
+	}
+	return 0;
+}
+
 ln_parser_t*
 ln_newParser(ln_ctx ctx,
 	json_object *prscnf)
@@ -218,6 +256,7 @@ ln_newParser(ln_ctx ctx,
 	const char *textconf = json_object_to_json_string(prscnf);
 	int assignedPrio = DFLT_USR_PARSER_PRIO;
 	int parserPrio;
+	uint8_t xf = 0;
 
 	json_object_object_get_ex(prscnf, "type", &json);
 	if(json == NULL) {
@@ -255,6 +294,13 @@ ln_newParser(ln_ctx ctx,
 		assignedPrio = json_object_get_int(json);
 	}
 
+	if(json_object_object_get_ex(prscnf, "decode", &json)) {
+		if(pdagParseDecode(ctx, json, prsid, name, &xf) != 0) {
+			free((void*)name);
+			goto done;
+		}
+		json_object_object_del(prscnf, "decode");
+	}
 	LN_DBGPRINTF(ctx, "assigned priority is %d", assignedPrio);
 
 	/* we need to remove already processed items from the config, so
@@ -276,6 +322,7 @@ ln_newParser(ln_ctx ctx,
 	node->prio = ((assignedPrio << 8) & 0xffffff00) | (parserPrio & 0xff);
 	node->name = name;
 	node->prsid = prsid;
+	node->xf = xf;
 	node->conf = strdup(textconf);
 	if(prsid == PRS_CUSTOM_TYPE) {
 		node->custType = custType;
@@ -1666,6 +1713,19 @@ fixJSON(struct ln_pdag *dag,
 		*value = NULL;
 		r = 0;
 		goto done;
+	}
+
+	if(prs->xf && *value != NULL
+	   && json_object_is_type(*value, json_type_string)) {
+		struct json_object *const xfv = ln_xf_new_string(prs->xf,
+			json_object_get_string(*value),
+			(size_t)json_object_get_string_len(*value));
+
+		/* Out of memory: the value is stored as it was read. */
+		if(xfv != NULL) {
+			json_object_put(*value);
+			*value = xfv;
+		}
 	}
 
 	if(prs->name ==  NULL) {

@@ -409,6 +409,20 @@ executed based on the parser-specific priority.
 
 The default priority value is 30,000.
 
+decode
+~~~~~~
+Transforms the string value of the field before it is stored. The value is
+one transform or several separated by ``|``: at most one decoder
+(``mime``, ``qp``, ``base64``) and ``lower``, which runs last. They are
+described under `Value transforms`_. A field that stores a number or an
+object is not changed, and neither is a value that does not decode.
+``decode`` needs a named field of a built-in type: it is refused on
+``-``, on ``.`` and on a user-defined type.
+
+::
+
+    rule=:Subject: %{"name":"email.subject", "type":"rest", "decode":"mime"}%
+
 Field types
 -----------
 We have legacy and regular field types. Pre-v2, we did not have user-defined types.
@@ -1568,7 +1582,9 @@ Value transforms
 ................
 
 A transform follows the destination as ``|<name>``. A mapping takes at
-most one decoder, and ``|lower`` after it; the decoder runs first.
+most one decoder, and ``|lower`` after it; the decoder runs first. The
+``decode`` field parameter applies the same transforms to a field the
+rule parses itself.
 
 ``lower``
     ASCII-lowercases the value.
