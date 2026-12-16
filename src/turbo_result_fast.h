@@ -62,7 +62,8 @@ typedef struct {
 	uint16_t    name_len;   /* Name length - 2 bytes */
 	uint8_t     type;       /* ln_ftype_t - 1 byte */
 	uint8_t     flags;      /* Flags - 1 byte */
-	uint32_t    _pad;       /* Padding - 4 bytes */
+	uint32_t    bind;       /* OP_BIND stamp of a binding of a name the
+	                         * rule binds twice; stale on other fields */
 	union {                 /* 48 bytes */
 		struct {
 			const char *ptr;
@@ -85,6 +86,9 @@ _Static_assert(sizeof(ln_fast_field_t) == 64, "Field must be 64 bytes");
 /* A rewrite= value for a name an earlier parser of the rule stored. The older
  * field stays untouched until the rule matches, so a backtrack (which only
  * rolls n_fields back) still finds it; OP_MATCH then drops it. */
+/* Dropped by OP_KEEP_LAST: a later binding of the rule stored the same
+ * name. The last OP_KEEP_LAST of the rule removes such fields. */
+#define LN_FFIELD_DROPPED     0x40
 #define LN_FFIELD_SUPERSEDES  0x80
 
 /**

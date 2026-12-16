@@ -86,6 +86,7 @@ struct ln_parser_s {
 	int prio;		/**< priority (combination of user- and parser-specific parts) */
 	const char *name;	/**< field name */
 	const char *conf;	/**< configuration as printable json for comparison reasons */
+	int rebound;		/**< binds a name its rule binds more than once */
 };
 
 struct ln_parser_info {
@@ -111,6 +112,7 @@ struct ln_pdag {
 	struct {
 		unsigned isTerminal:1;	/**< designates this node a terminal sequence */
 		unsigned visited:1;	/**< work var for recursive procedures */
+		unsigned bindsChecked:1; /**< the rule ending here had its bindings checked */
 	} flags;
 	struct json_object *tags;	/**< tags to assign to events of this type */
 	unsigned rewrite_id;		/**< 1-based JSON rewrite table, 0 = none */
@@ -125,6 +127,11 @@ struct ln_pdag {
 	// experimental, move outside later
 	const char *rb_file;
 	unsigned int rb_lineno;
+	/* Names the rule ending here binds more than once (terminal nodes):
+	 * the last binding of each is kept. */
+	char **dupNames;
+	unsigned char *dupNested; /**< a binding of dupNames[i] may store members */
+	unsigned nDupNames;
 };
 
 #ifdef ADVANCED_STATS

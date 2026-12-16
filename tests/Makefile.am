@@ -16,6 +16,7 @@ TESTS_TURBO_SHELLS = \
 	field_cef_rewrite.sh \
 	field_turbo_date_grammar.sh \
 	field_turbo_backtrack.sh \
+	rule_double_binding.sh \
 	turbo_parity.sh
 
 # re-enable if we really need the c program check check_PROGRAMS = json_eq user_test

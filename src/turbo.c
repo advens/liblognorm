@@ -561,6 +561,64 @@ emit_annotation_fields(compiler_t *comp, struct ln_pdag *node)
 	return 0;
 }
 
+/* A type body with a rule that binds a name twice ends in OP_KEEP_LAST,
+ * which needs n_fields at the start of the body. */
+static int
+bodyKeepsLast(const struct ln_pdag *const dag, const int depth)
+{
+	if (dag == NULL || depth > 4096)
+		return 0;
+	if (dag->nDupNames != 0)
+		return 1;
+	for (int i = 0 ; i < dag->nparsers ; ++i)
+		if (bodyKeepsLast(dag->parsers[i].node, depth + 1))
+			return 1;
+	return 0;
+}
+
+/* One OP_KEEP_LAST per name the rule ending at node binds twice. Returns the
+ * pc of the first one, or code_len when there is none. */
+static uint32_t
+emit_keep_last(compiler_t *comp, const struct ln_pdag *node, uint8_t flags)
+{
+	const uint32_t first = comp->turbo->code_len;
+
+	for (unsigned k = 0 ; k < node->nDupNames ; ++k) {
+		ln_instr_t instr = {0};
+		const char *const name = node->dupNames[k];
+
+		if (strlen(name) > UINT16_MAX)
+			return UINT32_MAX;
+		instr.op = OP_KEEP_LAST;
+		instr.flags = flags;
+		instr.aux = (uint16_t)strlen(name);
+		if (k + 1 == node->nDupNames)
+			instr.flags |= LN_INSTR_F_COMPACT;
+		if (!node->dupNested[k])
+			instr.flags |= LN_INSTR_F_EXACT;
+		if (store_field_name(comp, &instr, instr.data.str,
+				     sizeof(instr.data.str), name, strlen(name)) != 0
+		    || emit(comp, &instr) == UINT32_MAX)
+			return UINT32_MAX;
+	}
+	return first;
+}
+
+/* End of a type body: OP_KEEP_LAST if needed, then OP_RET. */
+static uint32_t
+emit_body_end(compiler_t *comp, const struct ln_pdag *node)
+{
+	ln_instr_t ret_instr = {0};
+	const uint32_t first = emit_keep_last(comp, node, LN_INSTR_F_IN_BODY);
+
+	if (first == UINT32_MAX)
+		return UINT32_MAX;
+	ret_instr.op = OP_RET;
+	if (emit(comp, &ret_instr) == UINT32_MAX)
+		return UINT32_MAX;
+	return first;
+}
+
 static uint32_t
 emit_match(compiler_t *comp, struct ln_pdag *node)
 {
@@ -583,6 +641,9 @@ emit_match(compiler_t *comp, struct ln_pdag *node)
 
 	/* Emit resolved annotation fields as static key-value pairs */
 	if (emit_annotation_fields(comp, node) != 0)
+		return UINT32_MAX;
+
+	if (emit_keep_last(comp, node, 0) == UINT32_MAX)
 		return UINT32_MAX;
 
 	/* Emit the MATCH instruction */
@@ -809,7 +870,7 @@ compile_repeat(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
  * and repeat bodies are separate trees and are compiled here; the sequential
  * next node is left to compile_parser / compile_node's linear loop. */
 static int
-emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
+emit_parser_body(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 {
 	uint32_t pc;
 	/*
@@ -831,6 +892,8 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 			!(fname[0] == '.' && fname[1] == '\0')) {
 			uint32_t ctx_pc = emit_ctx_push(comp, fname);
 			if (ctx_pc == UINT32_MAX) return -1;
+			if (prs->rebound)
+				comp->turbo->code[ctx_pc].flags |= LN_INSTR_F_REBOUND;
 			*out_pc = ctx_pc;
 		}
 
@@ -852,6 +915,15 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 				uint32_t type_start = comp->turbo->code_len;
 				comp->turbo->code[call_pc].data.jump.offset =
 					(int32_t)type_start - (int32_t)call_pc;
+
+				if (bodyKeepsLast(type_pdag, 0)) {
+					ln_instr_t start = {0};
+
+					start.op = OP_BIND;
+					start.flags = LN_INSTR_F_BODY_START;
+					if (emit(comp, &start) == UINT32_MAX)
+						return -1;
+				}
 
 				comp->in_custom_type++;
 				uint32_t type_entry;
@@ -1138,6 +1210,30 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 	return 0;
 }
 
+/* A binding of a name its rule binds twice is wrapped in OP_BIND, so the
+ * rule's OP_KEEP_LAST can tell the bindings of the name apart. */
+static int
+emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
+{
+	ln_instr_t bind = {0};
+	uint32_t start_pc, body_pc = 0;
+	int r;
+
+	if (!prs->rebound)
+		return emit_parser_body(comp, prs, out_pc);
+	bind.op = OP_BIND;
+	if ((start_pc = emit(comp, &bind)) == UINT32_MAX)
+		return -1;
+	r = emit_parser_body(comp, prs, &body_pc);
+	if (r != 0)
+		return r;
+	bind.flags = LN_INSTR_F_BIND_END;
+	if (emit(comp, &bind) == UINT32_MAX)
+		return -1;
+	*out_pc = start_pc;
+	return 0;
+}
+
 static int
 compile_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 {
@@ -1212,9 +1308,7 @@ compile_node(compiler_t *comp, struct ln_pdag *node, uint32_t *entry)
 			comp->depth--;
 			return (*entry == UINT32_MAX) ? -1 : 0;
 		} else {
-			ln_instr_t ret_instr = {0};
-			ret_instr.op = OP_RET;
-			*entry = emit(comp, &ret_instr);
+			*entry = emit_body_end(comp, node);
 			comp->depth--;
 			return (*entry == UINT32_MAX) ? -1 : 0;
 		}
@@ -1261,9 +1355,7 @@ compile_node(compiler_t *comp, struct ln_pdag *node, uint32_t *entry)
 					return -1;
 				}
 			} else {
-				ln_instr_t ret_instr = {0};
-				ret_instr.op = OP_RET;
-				if (emit(comp, &ret_instr) == UINT32_MAX) {
+				if (emit_body_end(comp, node) == UINT32_MAX) {
 					comp->depth--;
 					return -1;
 				}
@@ -1311,9 +1403,7 @@ compile_node(compiler_t *comp, struct ln_pdag *node, uint32_t *entry)
 				return -1;
 			}
 		} else {
-			ln_instr_t ret_instr = {0};
-			ret_instr.op = OP_RET;
-			if (emit(comp, &ret_instr) == UINT32_MAX) {
+			if (emit_body_end(comp, node) == UINT32_MAX) {
 				comp->depth--;
 				return -1;
 			}

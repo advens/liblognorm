@@ -129,6 +129,16 @@ typedef enum {
                               *   failOnDuplicate. */
 	OP_FIELD_XML    = 0x7A,  /**< XML document, stored as a JSON object.
 	                         *   Emitted only when FEATURE_XML is on. */
+	OP_BIND         = 0x7B,  /**< Around a binding of a name its rule binds
+	                         *   twice: without flags it marks where the
+	                         *   binding starts, with LN_INSTR_F_BIND_END it
+	                         *   stamps the fields the binding stored. With
+	                         *   LN_INSTR_F_BODY_START it opens a type body
+	                         *   that ends in OP_KEEP_LAST. */
+	OP_KEEP_LAST    = 0x7C,  /**< Before OP_MATCH (or OP_RET of a type body)
+	                         *   of a rule that binds a name twice: keep the
+	                         *   fields of the last binding of the name in
+	                         *   data.str, drop the others. */
 
 	/*=== Debug (0xF0-0xFF) ===*/
 	OP_NOP          = 0xF0,  /**< No operation */
@@ -259,6 +269,19 @@ _Static_assert(sizeof(ln_instr_t) == LN_INSTR_SIZE,
 #define LN_INSTR_F_STR_BS      0x80
 #define LN_STR_QBEGIN 58
 #define LN_STR_QEND   59
+#define LN_INSTR_F_BIND_END  0x01  /**< OP_BIND: end of the binding */
+#define LN_INSTR_F_BODY_START 0x02 /**< OP_BIND: start of a type body whose
+				    *  rules bind a name twice; records
+				    *  n_fields for its OP_KEEP_LAST */
+#define LN_INSTR_F_IN_BODY   0x01  /**< OP_KEEP_LAST: before the OP_RET of a
+				    *  type body, not the OP_MATCH of a rule */
+#define LN_INSTR_F_COMPACT   0x02  /**< OP_KEEP_LAST: the last one of the rule,
+				    *  removes the dropped fields */
+#define LN_INSTR_F_EXACT     0x04  /**< OP_KEEP_LAST: every binding of the name
+				    *  stores a scalar, no "name.member" field */
+#define LN_INSTR_F_REBOUND   0x01  /**< OP_CTX_PUSH: a binding of a name its
+				    *  rule binds twice, stored even when the
+				    *  name is already there */
 /*
  * OP_STATIC_FIELD only ever carries LN_INSTR_F_KV_POOL, so the remaining bits
  * are free for it to reuse. This one shares its value with
