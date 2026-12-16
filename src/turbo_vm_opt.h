@@ -129,6 +129,8 @@
 		LN_DISPATCH_SLOT(OP_FIELD_KERNEL_TS, op_field_kernel_ts), \
 		LN_DISPATCH_SLOT(OP_CISCO_IFACE, op_cisco_iface), \
 		LN_DISPATCH_SLOT(OP_REPEAT, op_repeat), \
+		LN_DISPATCH_SLOT(OP_BIND, op_bind), \
+		LN_DISPATCH_SLOT(OP_KEEP_LAST, op_keep_last), \
 		/* Debug (0xF0-0xFF) */ \
 		LN_DISPATCH_SLOT(OP_NOP, op_nop), \
 		LN_DISPATCH_SLOT(OP_DEBUG, op_debug), \

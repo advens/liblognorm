@@ -197,6 +197,18 @@ typedef struct {
 	/* result->n_fields when the innermost running repeat subroutine
 	 * started: a failed iteration rolls n_fields back to it. */
 	uint8_t     sub_floor;
+
+	/* Bindings of a name the rule binds twice (OP_BIND, OP_KEEP_LAST),
+	 * kept after the fields the hot path uses: n_fields when a type body
+	 * that ends in OP_KEEP_LAST starts, per call depth; the first field
+	 * of the open binding, per call depth; the last stamp handed out and
+	 * the last one of the previous line. A field whose stamp is not above
+	 * bind_line0 was not stamped on this line. */
+	uint32_t    call_nfields[LN_VM_MAX_CALLS];
+	uint32_t    bind_start[LN_VM_MAX_CALLS + 1];
+	uint32_t    bind_seq;
+	uint32_t    bind_line0;
+	uint8_t     keep_dropped;   /**< OP_KEEP_LAST dropped a field */
 } ln_vm_t;
 
 /*============================================================================

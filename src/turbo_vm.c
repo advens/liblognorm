@@ -89,6 +89,8 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_FIELD_REST:     return "FIELD_REST";
 	case OP_FIELD_JSON:     return "FIELD_JSON";
 	case OP_FIELD_XML:      return "FIELD_XML";
+	case OP_BIND:           return "BIND";
+	case OP_KEEP_LAST:      return "KEEP_LAST";
 	case OP_FIELD_MAC:      return "FIELD_MAC";
 	case OP_FIELD_DATE:     return "FIELD_DATE";
 	case OP_FIELD_TIME:     return "FIELD_TIME";
@@ -250,6 +252,7 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_RULE_ID:
 	case OP_CTX_PUSH:
 	case OP_CTX_NEST:
+	case OP_KEEP_LAST:
 	case OP_FIELD_WORD:
 	case OP_FIELD_STRING:
 	case OP_FIELD_INT:
@@ -386,6 +389,8 @@ ln_vm_reset(ln_vm_t *vm)
 	vm->ip = NULL;
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
+	vm->keep_dropped = 0;
+	vm->bind_line0 = vm->bind_seq;
 	vm->field_ctx_sp = 0;
 	vm->sub_floor = 0;
 	vm->result = NULL;
@@ -651,7 +656,7 @@ turbo_date_span(const int kind, const char *const str, const size_t strLen)
  *============================================================================*/
 
 static inline bool
-vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
+vm_push_field_ctx_ex(ln_vm_t *vm, const char *name, bool is_nested, bool rebound)
 {
 	ln_field_ctx_t *ctx;
 	bool discard;
@@ -719,7 +724,7 @@ vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
 	 * stored as name.date / name.time and the serializer then replaced
 	 * the scalar with a nested object.
 	 */
-	if (!discard && name != NULL && name[0] != '\0'
+	if (!discard && !rebound && name != NULL && name[0] != '\0'
 	    && !(name[0] == '.' && name[1] == '\0')
 	    && vm->result != NULL && vm->result->n_fields != 0) {
 		size_t nl = strlen(name);
@@ -739,6 +744,12 @@ vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
 		  name ? name : "(null)", vm->field_ctx_sp, is_nested);
 
 	return true;
+}
+
+static inline bool
+vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
+{
+	return vm_push_field_ctx_ex(vm, name, is_nested, false);
 }
 
 static const char *vm_build_field_name(ln_vm_t *vm, const char *name, uint16_t *out_len);
@@ -2965,6 +2976,122 @@ vm_resolve_supersedes(ln_fast_result_t *r)
 	r->flags &= (uint8_t)~LN_FRESULT_SUPERSEDE;
 }
 
+/*
+ * A rule that binds a name twice keeps the last binding, as the walker does.
+ * OP_BIND stamps the fields each binding of such a name stores, and
+ * OP_KEEP_LAST, before the rule's OP_MATCH (or the type body's OP_RET),
+ * drops the fields of every binding of the name but the last. A field
+ * belongs to the name when it is the name or nested under it ("a" for
+ * "%a:word%", "a.v" for "%a:@t%"), after `prefix` bytes of context.
+ */
+static inline bool
+vm_field_of(const ln_fast_field_t *f, const char *name, uint16_t nl, uint16_t prefix)
+{
+	const uint32_t end = (uint32_t)prefix + nl;
+
+	return f->name_len >= end && f->name[prefix] == name[0]
+	    && (f->name_len == end || f->name[end] == '.')
+	    && memcmp(f->name + prefix, name, nl) == 0;
+}
+
+static void
+vm_keep_last(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	const char *name;
+	uint32_t from = 0, last_bind = 0;
+	uint16_t prefix = 0;
+	const uint16_t nl = inst->aux;
+	int k, seen = 0;
+
+	if (r == NULL || nl == 0)
+		return;
+	name = turbo_iname(vm, inst, inst->data.str);
+	if (inst->flags & LN_INSTR_F_IN_BODY) {
+		/* the body's own fields, named under the context it runs in */
+		if (vm->call_sp > 0)
+			from = vm->call_nfields[vm->call_sp - 1];
+		if (vm->field_ctx_sp > 0) {
+			const ln_field_ctx_t *const c = &vm->field_ctx[vm->field_ctx_sp - 1];
+			if (c->name_len != 0)
+				prefix = (uint16_t)(c->name_len + 1);
+		}
+	}
+	/* From the end: the first field of the name found belongs to the last
+	 * binding; a field of the name from another binding is dropped. */
+	if (inst->flags & LN_INSTR_F_EXACT) {
+		const uint32_t end = (uint32_t)prefix + nl;
+
+		for (k = (int)r->n_fields - 1; k >= (int)from; k--) {
+			ln_fast_field_t *const f = &r->fields[k];
+
+			if (f->name_len != end || f->bind <= vm->bind_line0
+			    || memcmp(f->name + prefix, name, nl) != 0)
+				continue;
+			if (!seen) {
+				seen = 1;
+				last_bind = f->bind;
+			} else if (f->bind != last_bind) {
+				f->flags |= LN_FFIELD_DROPPED;
+				vm->keep_dropped = 1;
+			}
+		}
+	} else for (k = (int)r->n_fields - 1; k >= (int)from; k--) {
+		ln_fast_field_t *const f = &r->fields[k];
+
+		if (f->bind <= vm->bind_line0 || !vm_field_of(f, name, nl, prefix))
+			continue;
+		if (!seen) {
+			seen = 1;
+			last_bind = f->bind;
+		} else if (f->bind != last_bind) {
+			f->flags |= LN_FFIELD_DROPPED;
+			vm->keep_dropped = 1;
+		}
+	}
+	if ((inst->flags & LN_INSTR_F_COMPACT) && vm->keep_dropped) {
+		uint32_t w = from, i;
+
+		vm->keep_dropped = 0;
+		for (i = from; i < r->n_fields; i++) {
+			if (r->fields[i].flags & LN_FFIELD_DROPPED)
+				continue;
+			if (w != i)
+				r->fields[w] = r->fields[i];
+			w++;
+		}
+		r->n_fields = (uint8_t)w;
+	}
+}
+
+/* OP_BIND. Without flags a binding starts; with LN_INSTR_F_BIND_END it
+ * ended: stamp what it stored. A backtrack never resumes between the two
+ * without running the start again, so the start is current. With
+ * LN_INSTR_F_BODY_START a type body starts and its OP_KEEP_LAST will
+ * look at the fields stored from here on. */
+static inline void
+vm_bind(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	uint32_t k;
+
+	if (r == NULL)
+		return;
+	if (inst->flags & LN_INSTR_F_BODY_START) {
+		if (vm->call_sp > 0)
+			vm->call_nfields[vm->call_sp - 1] = r->n_fields;
+		return;
+	}
+	if (!(inst->flags & LN_INSTR_F_BIND_END)) {
+		vm->bind_start[vm->call_sp] = r->n_fields;
+		return;
+	}
+	if (++vm->bind_seq == 0)
+		vm->bind_seq = 1;
+	for (k = vm->bind_start[vm->call_sp]; k < r->n_fields; k++)
+		r->fields[k].bind = vm->bind_seq;
+}
+
 /* Last write wins, matching json_object_object_add on the walker.
  * Called only when a rewrite table is active. The no-map path appends
  * and does not scan. A slot this object stored is reused. A name an earlier
@@ -4366,7 +4493,8 @@ vm_exec_instr(ln_vm_t *vm)
 	/*=== Field Context ===*/
 
 	case OP_CTX_PUSH: {
-		if (!vm_push_field_ctx(vm, turbo_iname(vm, inst, inst->data.str), false)) return -1;
+		if (!vm_push_field_ctx_ex(vm, turbo_iname(vm, inst, inst->data.str), false,
+					  (inst->flags & LN_INSTR_F_REBOUND) != 0)) return -1;
 		vm->pc++;
 		return 1;
 	}
@@ -5060,6 +5188,16 @@ vm_exec_instr(ln_vm_t *vm)
 		vm->pc++;
 		return 1;
 
+	case OP_BIND:
+		vm_bind(vm, inst);
+		vm->pc++;
+		return 1;
+
+	case OP_KEEP_LAST:
+		vm_keep_last(vm, inst);
+		vm->pc++;
+		return 1;
+
 	case OP_DEBUG:
 		fprintf(stderr, "[DEBUG] pc=%u ip=%zu ctx_sp=%u\n",
 				vm->pc, (size_t)(vm->ip - vm->input), vm->field_ctx_sp);
@@ -5447,6 +5585,8 @@ ln_vm_exec(ln_vm_t *vm, const ln_program_t *prog,
 	vm->ip = input;
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
+	vm->keep_dropped = 0;
+	vm->bind_line0 = vm->bind_seq;
 	vm->field_ctx_sp = 0;
 	vm->sub_floor = 0;
 	vm->result = result;
@@ -5611,7 +5751,8 @@ ln_vm_continue(ln_vm_t *vm)
 
 	CASE(ctx_push) {
 		const ln_instr_t *inst = INST();
-		if (UNLIKELY(!vm_push_field_ctx(vm, turbo_iname(vm, inst, inst->data.str), false))) {
+		if (UNLIKELY(!vm_push_field_ctx_ex(vm, turbo_iname(vm, inst, inst->data.str), false,
+						   (inst->flags & LN_INSTR_F_REBOUND) != 0))) {
 			WRITEBACK();
 			BACKTRACK();
 		}
@@ -6578,6 +6719,18 @@ ln_vm_continue(ln_vm_t *vm)
 	 *=================================================================*/
 
 	CASE(nop) {
+		pc++;
+		DISPATCH();
+	}
+
+	CASE(bind) {
+		vm_bind(vm, INST());
+		pc++;
+		DISPATCH();
+	}
+
+	CASE(keep_last) {
+		vm_keep_last(vm, INST());
 		pc++;
 		DISPATCH();
 	}

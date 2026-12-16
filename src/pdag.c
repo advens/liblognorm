@@ -346,6 +346,10 @@ ln_pdagDelete(struct ln_pdag *const __restrict__ pdag)
 	free(pdag->parsers);
 	free((void*)pdag->rb_id);
 	free((void*)pdag->rb_file);
+	for(unsigned k = 0 ; k < pdag->nDupNames ; ++k)
+		free(pdag->dupNames[k]);
+	free(pdag->dupNames);
+	free(pdag->dupNested);
 	free(pdag);
 done:	return;
 }
@@ -529,6 +533,259 @@ done:	return;
  * Optimize the pdag.
  * This includes all components.
  */
+/*
+ * Names a rule binds more than once.
+ *
+ * A rule binds a name with a named field (a custom type included) and with
+ * a custom type it merges with "." (the names its body binds). A name bound
+ * twice is reported at load time, and the rule keeps the last binding, on
+ * both engines: the parsers that bind it are flagged (rebound), and the
+ * terminal node of the rule lists the names (dupNames). The walker stores a
+ * rule's fields last to first, so a flagged store keeps a name already
+ * there; TurboVM drops the earlier bindings before the rule matches. Keys a
+ * "." parser reads from the message (name-value-list, json, ...) are not
+ * known at load time and are not covered here.
+ */
+struct bind_names {
+	const char **v;
+	unsigned char *nested;	/* a binding of the name may store members */
+	size_t n;
+	size_t max;
+};
+
+static int
+bindNamesAdd(struct bind_names *const bn, const char *const name, const int nested)
+{
+	for(size_t k = 0 ; k < bn->n ; ++k)
+		if(!strcmp(bn->v[k], name)) {
+			bn->nested[k] |= nested;
+			return 0;
+		}
+	if(bn->n == bn->max) {
+		const size_t max = bn->max ? 2 * bn->max : 8;
+		const char **const v = realloc(bn->v, max * sizeof(*v));
+		if(v == NULL)
+			return -1;
+		bn->v = v;
+		unsigned char *const nv = realloc(bn->nested, max);
+		if(nv == NULL)
+			return -1;
+		bn->nested = nv;
+		bn->max = max;
+	}
+	bn->nested[bn->n] = nested;
+	bn->v[bn->n++] = name;
+	return 0;
+}
+
+static void
+bindNamesFree(struct bind_names *const bn)
+{
+	free(bn->v);
+	free(bn->nested);
+}
+
+/* A named parser whose value is a string or a number, never an object or
+ * an array. */
+static int
+storesScalar(const ln_parser_t *const prs)
+{
+	static const char *const structured[] = { "repeat", "cisco-interface-spec",
+		"json", "cee-syslog", "cef", "v2-iptables", "name-value-list",
+		"checkpoint-lea", "xml" };
+	const char *name;
+
+	if(prs->prsid == PRS_CUSTOM_TYPE || prs->prsid >= NPARSERS)
+		return 0;
+	name = parser_lookup_table[prs->prsid].name;
+	for(size_t k = 0 ; k < sizeof(structured) / sizeof(structured[0]) ; ++k)
+		if(!strcmp(name, structured[k]))
+			return 0;
+	return 1;
+}
+
+static int
+bindNamesHas(const struct bind_names *const bn, const char *const name)
+{
+	for(size_t k = 0 ; k < bn->n ; ++k)
+		if(!strcmp(bn->v[k], name))
+			return 1;
+	return 0;
+}
+
+static int bindingNames(ln_ctx ctx, const ln_parser_t *prs,
+	struct bind_names *bn, int depth);
+
+/* Every top-level name some alternative of a type body binds. */
+static int
+typeNames(ln_ctx ctx, struct ln_pdag *const dag, struct bind_names *const bn,
+	const int depth)
+{
+	if(dag == NULL)
+		return 0;
+	for(int i = 0 ; i < dag->nparsers ; ++i) {
+		if(bindingNames(ctx, &dag->parsers[i], bn, depth) != 0
+		   || typeNames(ctx, dag->parsers[i].node, bn, depth) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* The top-level names a parser binds. Types nested deeper than the limit
+ * (a type using itself) are not followed. */
+static int
+bindingNames(ln_ctx ctx, const ln_parser_t *const prs, struct bind_names *const bn,
+	const int depth)
+{
+	if(prs->name == NULL || !strcmp(prs->name, "-"))
+		return 0;
+	if(strcmp(prs->name, "."))
+		return bindNamesAdd(bn, prs->name, !storesScalar(prs));
+	if(prs->prsid != PRS_CUSTOM_TYPE || depth >= 16
+	   || prs->custType < 0 || prs->custType >= ctx->nTypes)
+		return 0;
+	return typeNames(ctx, ctx->type_pdags[prs->custType].pdag, bn, depth + 1);
+}
+
+struct bind_path {
+	ln_parser_t **v;
+	size_t n;
+	size_t max;
+};
+
+static void
+reportDupName(ln_ctx ctx, const struct ln_pdag *const dag, const char *const name)
+{
+	const char *const file = ctx->conf_file;
+	const unsigned int line = ctx->conf_ln_nbr;
+
+	/* report against the rule, not the line read last */
+	if(dag->rb_file != NULL) {
+		ctx->conf_file = dag->rb_file;
+		ctx->conf_ln_nbr = dag->rb_lineno;
+	}
+	ln_errprintf(ctx, 0, "rule binds field '%s' more than once, "
+		"the last value is kept", name);
+	ctx->conf_file = file;
+	ctx->conf_ln_nbr = line;
+}
+
+/* Check the rule that ends at terminal node dag. */
+static int
+checkRuleBindings(ln_ctx ctx, struct ln_pdag *const dag,
+	const struct bind_path *const path)
+{
+	struct bind_names *bn;
+	struct bind_names dup = { NULL, NULL, 0, 0 };
+	int r = 0;
+
+	if(path->n < 2)
+		return 0;
+	if((bn = calloc(path->n, sizeof(*bn))) == NULL)
+		return -1;
+	for(size_t k = 0 ; k < path->n ; ++k) {
+		if(bindingNames(ctx, path->v[k], &bn[k], 0) != 0) {
+			r = -1;
+			goto done;
+		}
+	}
+	for(size_t k = 0 ; k < path->n ; ++k) {
+		for(size_t i = 0 ; i < bn[k].n ; ++i) {
+			const char *const name = bn[k].v[i];
+
+			if(bindNamesHas(&dup, name))
+				continue;
+			for(size_t m = k + 1 ; m < path->n ; ++m) {
+				if(bindNamesHas(&bn[m], name)) {
+					if(bindNamesAdd(&dup, name, 0) != 0) {
+						r = -1;
+						goto done;
+					}
+					reportDupName(ctx, dag, name);
+					break;
+				}
+			}
+		}
+	}
+	if(dup.n == 0)
+		goto done;
+	if((dag->dupNames = calloc(dup.n, sizeof(char *))) == NULL
+	   || (dag->dupNested = calloc(dup.n, 1)) == NULL) {
+		r = -1;
+		goto done;
+	}
+	for(size_t k = 0 ; k < path->n ; ++k)
+		for(size_t i = 0 ; i < bn[k].n ; ++i)
+			if(bindNamesHas(&dup, bn[k].v[i])) {
+				path->v[k]->rebound = 1;
+				bindNamesAdd(&dup, bn[k].v[i], bn[k].nested[i]);
+			}
+	for(size_t i = 0 ; i < dup.n ; ++i) {
+		if((dag->dupNames[i] = strdup(dup.v[i])) == NULL) {
+			r = -1;
+			goto done;
+		}
+		dag->dupNested[i] = dup.nested[i];
+		dag->nDupNames++;
+	}
+done:
+	for(size_t k = 0 ; k < path->n ; ++k)
+		bindNamesFree(&bn[k]);
+	free(bn);
+	bindNamesFree(&dup);
+	return r;
+}
+
+static int
+checkBindings(ln_ctx ctx, struct ln_pdag *const dag, struct bind_path *const path,
+	const int depth)
+{
+	if(dag == NULL || depth > 4096)
+		return 0;
+	if(dag->flags.isTerminal && !dag->flags.bindsChecked) {
+		dag->flags.bindsChecked = 1;
+		if(checkRuleBindings(ctx, dag, path) != 0)
+			return -1;
+	}
+	for(int i = 0 ; i < dag->nparsers ; ++i) {
+		ln_parser_t *const prs = &dag->parsers[i];
+		const int binds = prs->name != NULL && strcmp(prs->name, "-");
+
+		if(binds) {
+			if(path->n == path->max) {
+				const size_t max = path->max ? 2 * path->max : 16;
+				ln_parser_t **const v = realloc(path->v, max * sizeof(*v));
+				if(v == NULL)
+					return -1;
+				path->v = v;
+				path->max = max;
+			}
+			path->v[path->n++] = prs;
+		}
+		const int r = checkBindings(ctx, prs->node, path, depth + 1);
+		if(binds)
+			path->n--;
+		if(r != 0)
+			return r;
+	}
+	return 0;
+}
+
+static void
+ln_pdagCheckBindings(ln_ctx ctx)
+{
+	struct bind_path path = { NULL, 0, 0 };
+	int r = 0;
+
+	for(int i = 0 ; i < ctx->nTypes && r == 0 ; ++i)
+		r = checkBindings(ctx, ctx->type_pdags[i].pdag, &path, 0);
+	if(r == 0)
+		r = checkBindings(ctx, ctx->pdag, &path, 0);
+	if(r != 0)
+		ln_errprintf(ctx, 0, "out of memory while checking field bindings");
+	free(path.v);
+}
+
 int
 ln_pdagOptimize(ln_ctx ctx)
 {
@@ -544,6 +801,7 @@ ln_pdagOptimize(ln_ctx ctx)
 	ln_pdagComponentOptimize(ctx, ctx->pdag);
 	LN_DBGPRINTF(ctx, "finished optimizing main pdag component");
 	ln_pdagComponentSetIDs(ctx, ctx->pdag, "");
+	ln_pdagCheckBindings(ctx);
 LN_DBGPRINTF(ctx, "---AFTER OPTIMIZATION------------------");
 ln_displayPDAG(ctx);
 LN_DBGPRINTF(ctx, "=======================================");
@@ -1374,6 +1632,22 @@ checkDuplicate(const ln_parser_t *const prs,
 	return r;
 }
 
+/* Store a named parser's value. A name is normally new in its object, so
+ * the key scan is skipped. When the rule may bind the name more than once
+ * (rebound), the walker stores the rule's fields last to first: a name
+ * already there was bound later, and that value is kept. */
+static void
+addParsedField(struct json_object *const json, const ln_parser_t *const prs,
+	struct json_object *const val)
+{
+	if(prs->rebound && json_object_object_get_ex(json, prs->name, NULL)) {
+		json_object_put(val);
+		return;
+	}
+	json_object_object_add_ex(json, prs->name, val,
+		JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+}
+
 /* Do some fixup to the json that we cannot do on a lower layer */
 static int
 fixJSON(struct ln_pdag *dag,
@@ -1438,8 +1712,18 @@ fixJSON(struct ln_pdag *dag,
 					*value = NULL;
 					goto done;
 				}
-				json_object_get(val);
-				json_object_object_add(json, key, val);
+				if(prs->rebound) {
+					/* stored last to first: a name already
+					 * there was bound later in the rule */
+					if(!json_object_object_get_ex(json, key, NULL)) {
+						json_object_get(val);
+						json_object_object_add_ex(json, key, val,
+							JSON_C_OBJECT_ADD_KEY_IS_NEW);
+					}
+				} else {
+					json_object_get(val);
+					json_object_object_add(json, key, val);
+				}
 				json_object_iter_next(&it);
 			}
 			json_object_put(*value);
@@ -1485,8 +1769,7 @@ fixJSON(struct ln_pdag *dag,
 				}
 				json_object_get(valDotDot);
 				json_object_put(*value);
-				json_object_object_add_ex(json, prs->name, valDotDot,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+				addParsedField(json, prs, valDotDot);
 			} else {
 				if(failOnDuplicate && json_object_object_get_ex(json, prs->name, NULL)) {
 					LN_DBGPRINTF(dag->ctx, "field name '%s' already exists with failOnDuplicate set",
@@ -1495,8 +1778,7 @@ fixJSON(struct ln_pdag *dag,
 					*value = NULL;
 					goto done;
 				}
-				json_object_object_add_ex(json, prs->name, *value,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+				addParsedField(json, prs, *value);
 			}
 		}
 		r = 0;
