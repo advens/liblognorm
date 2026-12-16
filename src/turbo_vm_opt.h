@@ -97,6 +97,7 @@
 		LN_DISPATCH_SLOT(OP_FIELD_DATE, op_field_date), \
 		LN_DISPATCH_SLOT(OP_FIELD_REGEX, op_field_regex), \
 		LN_DISPATCH_SLOT(OP_FIELD_NAME_VALUE, op_field_name_value), \
+		LN_DISPATCH_SLOT(OP_FIELD_STRING, op_field_string), \
 		/* Skipping (0x40-0x45) */ \
 		LN_DISPATCH_SLOT(OP_SKIP_SPACE, op_skip_space), \
 		LN_DISPATCH_SLOT(OP_SKIP_SPACE1, op_skip_space1), \

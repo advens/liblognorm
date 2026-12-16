@@ -58,6 +58,11 @@ struct ln_turbo_ctx_s {
 	uint32_t        strpool_len;
 	uint32_t        strpool_cap;
 
+	/* Compiled string fields, indexed by OP_FIELD_STRING aux. */
+	struct ln_str_spec *str_specs;
+	uint32_t        str_specs_len;
+	uint32_t        str_specs_cap;
+
 	/* Arena for overflow allocations */
 	ln_arena_t      arena;
 
@@ -225,6 +230,94 @@ strpool_intern(compiler_t *comp, const char *s, size_t len)
 	turbo->strpool[off + len] = '\0';
 	turbo->strpool_len += (uint32_t)len + 1;
 	return off;
+}
+
+/* Shufti tables for the bytes the string scan skips (stop[c] == 0). Every
+ * high nibble gets the bit of its column of low nibbles; up to 8 distinct
+ * columns fit, which covers ASCII classes. Otherwise the scan stays on the
+ * stop table. */
+static void
+str_cls_build(struct ln_str_cls *const c)
+{
+	uint16_t col[16] = {0}, uniq[8];
+	unsigned h, l, k, nuniq = 0;
+
+	memset(c->lo, 0, sizeof(c->lo));
+	memset(c->hi, 0, sizeof(c->hi));
+	c->simd = 0;
+	for (h = 0; h < 16; h++)
+		for (l = 0; l < 16; l++)
+			if (!c->stop[(h << 4) | l])
+				col[h] |= (uint16_t)(1u << l);
+	for (h = 0; h < 16; h++) {
+		if (col[h] == 0)
+			continue;
+		for (k = 0; k < nuniq && uniq[k] != col[h]; k++)
+			;
+		if (k == nuniq) {
+			if (nuniq == 8)
+				return;
+			uniq[nuniq++] = col[h];
+		}
+		c->hi[h] = (uint8_t)(1u << k);
+	}
+	for (k = 0; k < nuniq; k++)
+		for (l = 0; l < 16; l++)
+			if (uniq[k] & (1u << l))
+				c->lo[l] |= (uint8_t)(1u << k);
+	c->simd = 1;
+}
+
+/* Compile the options of a string field. Returns its index, or -1. */
+static int
+str_spec_add(compiler_t *comp, const ln_parser_t *prs)
+{
+	ln_turbo_ctx_t *const turbo = comp->turbo;
+	struct ln_string_opts o;
+	struct ln_str_spec *sp;
+	unsigned c;
+
+	if (prs->parser_data == NULL || turbo->str_specs_len >= UINT16_MAX)
+		return -1;
+	if (turbo->str_specs_len == turbo->str_specs_cap) {
+		const uint32_t cap = turbo->str_specs_cap ? 2 * turbo->str_specs_cap : 8;
+		struct ln_str_spec *np = realloc(turbo->str_specs, cap * sizeof(*np));
+
+		if (np == NULL)
+			return -1;
+		turbo->str_specs = np;
+		turbo->str_specs_cap = cap;
+	}
+	ln_v2_stringOpts(prs->parser_data, &o);
+	sp = &turbo->str_specs[turbo->str_specs_len];
+	memset(sp, 0, sizeof(*sp));
+	sp->quote_mode = (uint8_t)o.quote_mode;
+	sp->esc_backslash = (uint8_t)o.esc_backslash;
+	sp->esc_double = (uint8_t)o.esc_double;
+	sp->lazy = (uint8_t)o.lazy;
+	sp->dash_is_empty = (uint8_t)(o.dash_is_empty != 0);
+	sp->qchar_begin = o.qchar_begin;
+	sp->qchar_end = o.qchar_end;
+	for (c = 0; c < 256; c++) {
+		const uint8_t stop = o.permitted[c] == 0;
+
+		sp->permitted[c] = (uint8_t)!stop;
+		sp->unquoted.stop[c] = stop;
+		sp->quoted.stop[c] = stop;
+	}
+	sp->unquoted.stop[' '] = 1;
+	sp->quoted.stop[o.qchar_end] = 1;
+	if (o.esc_backslash) {
+		sp->unquoted.stop['\\'] = 1;
+		sp->quoted.stop['\\'] = 1;
+	}
+	sp->plain = (uint8_t)(!o.dash_is_empty);
+	for (c = 0; c < 256 && sp->plain; c++)
+		if (o.permitted[c] == 0)
+			sp->plain = 0;
+	str_cls_build(&sp->unquoted);
+	str_cls_build(&sp->quoted);
+	return (int)turbo->str_specs_len++;
 }
 
 /* Store a field/context name into an instruction's inline buffer, or, when it
@@ -644,39 +737,6 @@ turbo_date_wants_conversion(int prsid, const void *pdata)
 	return 0;
 }
 
-/* Forward declaration for Checkpoint LEA parser data (defined in parser.c). */
-/*
- * Layout must match struct data_String in parser.c: quoteMode, flags,
- * matching, dashIsEmpty, qchars, then perm_chars[256]. We only read
- * matching and perm_chars.
- */
-struct data_String {
-	int quoteMode;
-	unsigned flags;
-	int matching; /* 0 exact, 1 lazy */
-	int dashIsEmpty;
-	char qchar_begin;
-	char qchar_end;
-	char perm_chars[256];
-};
-
-static int
-string_pdata_hexdigit_lazy(const void *pdata)
-{
-	const struct data_String *data = (const struct data_String *)pdata;
-	unsigned i;
-
-	if (data == NULL || data->matching != 1)
-		return 0;
-	for (i = 0; i < 256; i++) {
-		int want = ((i >= '0' && i <= '9') || (i >= 'a' && i <= 'f')
-			    || (i >= 'A' && i <= 'F'));
-		if (!!data->perm_chars[i] != want)
-			return 0;
-	}
-	return 1;
-}
-
 struct data_CheckpointLEA {
 	char terminator;
 };
@@ -970,12 +1030,34 @@ emit_parser(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 		comp->turbo->code[pc].aux =
 			(uint16_t)ln_rewrite_id_for_parser(prs);
 
-	/* string{hexdigit,lazy} stops at the first non-hex byte, not at a space.
-	 * Mapping it to a whitespace word ate "01250003:5:" as one field and
-	 * the rest of the rule failed. aux 1 selects that scan on OP_FIELD_WORD. */
-	if (op == OP_FIELD_WORD && prs->prsid == PRSID_STRING
-	    && string_pdata_hexdigit_lazy(prs->parser_data))
-		comp->turbo->code[pc].aux = 1;
+	/* string compiles its options (quoting modes, escapes, quote
+	 * characters, permitted set, matching mode, dashIsEmpty) for
+	 * OP_FIELD_STRING. */
+	if (op == OP_FIELD_WORD && prs->prsid == PRSID_STRING) {
+		const int idx = str_spec_add(comp, prs);
+
+		if (idx < 0)
+			return -1;
+		comp->turbo->code[pc].op = OP_FIELD_STRING;
+		comp->turbo->code[pc].aux = (uint16_t)idx;
+		{
+			const struct ln_str_spec *sp = &comp->turbo->str_specs[idx];
+
+			ln_instr_t *const in = &comp->turbo->code[pc];
+			const int room = (in->flags & LN_INSTR_F_NAME_POOL)
+				|| strnlen(in->data.str, sizeof(in->data.str)) < LN_STR_QBEGIN;
+
+			if (sp->plain && room && sp->quote_mode != 2) {
+				in->flags |= LN_INSTR_F_STR_PLAIN;
+				if (sp->quote_mode == 1)
+					in->flags |= LN_INSTR_F_STR_NOQUOTE;
+				if (sp->esc_backslash)
+					in->flags |= LN_INSTR_F_STR_BS;
+				in->data.bytes[LN_STR_QBEGIN] = sp->qchar_begin;
+				in->data.bytes[LN_STR_QEND] = sp->qchar_end;
+			}
+		}
+	}
 	/* Alpha stops at the first non-letter. Mapping it to a whitespace
 	 * word ate "alice<NBSP>Host" as one field. aux 2 selects isalpha. */
 	if (op == OP_FIELD_WORD && prs->prsid == PRSID_ALPHA)
@@ -1300,6 +1382,9 @@ ln_turbo_ctx_free(ln_turbo_ctx_t *turbo)
 	free(turbo->strpool);
 	turbo->strpool = NULL;
 	turbo->strpool_len = turbo->strpool_cap = 0;
+	free(turbo->str_specs);
+	turbo->str_specs = NULL;
+	turbo->str_specs_len = turbo->str_specs_cap = 0;
 	if (turbo->json_buf) {
 		free(turbo->json_buf);
 		turbo->json_buf = NULL;
@@ -1407,6 +1492,7 @@ ln_turbo_compile(ln_ctx ctx)
 	free(turbo->strpool);
 	turbo->strpool = NULL;
 	turbo->strpool_len = 0;
+	turbo->str_specs_len = 0;
 	turbo->strpool_cap = 0;
 
 	compiler_t comp = {0};
@@ -1437,6 +1523,7 @@ ln_turbo_compile(ln_ctx ctx)
 		free(turbo->strpool);
 		turbo->strpool = NULL;
 		turbo->strpool_len = 0;
+		turbo->str_specs_len = 0;
 		turbo->strpool_cap = 0;
 		return -1;
 	}
@@ -1453,6 +1540,7 @@ ln_turbo_compile(ln_ctx ctx)
 		free(turbo->strpool);
 		turbo->strpool = NULL;
 		turbo->strpool_len = 0;
+		turbo->str_specs_len = 0;
 		turbo->strpool_cap = 0;
 		return -1;
 	}
@@ -1467,6 +1555,7 @@ ln_turbo_compile(ln_ctx ctx)
 		free(turbo->strpool);
 		turbo->strpool = NULL;
 		turbo->strpool_len = 0;
+		turbo->str_specs_len = 0;
 		turbo->strpool_cap = 0;
 		return -1;
 	}
@@ -1514,6 +1603,8 @@ ln_turbo_normalize_to_str(ln_ctx ctx, const char *str, size_t strLen,
 		.strpool = turbo->strpool
 	};
 	prog.rw_tabs = ln_rewrite_tabs(ctx, &prog.n_rw_tabs);
+	prog.str_specs = turbo->str_specs;
+	prog.n_str_specs = turbo->str_specs_len;
 
 	/* Execute VM with fast result */
 	int r = ln_vm_exec(&turbo->vm, &prog, str, strLen, &turbo->result);
@@ -1643,6 +1734,8 @@ ln_turbo_normalize_raw(ln_ctx ctx, const char *str, size_t strLen,
 		.strpool = turbo->strpool
 	};
 	prog.rw_tabs = ln_rewrite_tabs(ctx, &prog.n_rw_tabs);
+	prog.str_specs = turbo->str_specs;
+	prog.n_str_specs = turbo->str_specs_len;
 
 	/* Execute VM */
 	int r = ln_vm_exec(&turbo->vm, &prog, str, strLen, &turbo->result);

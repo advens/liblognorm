@@ -69,6 +69,8 @@ typedef enum {
 	OP_FIELD_DATE   = 0x2D,  /**< Extract date/timestamp */
 	OP_FIELD_REGEX  = 0x2E,  /**< Extract via regex (external) */
 	OP_FIELD_NAME_VALUE = 0x2F, /**< Parse name=value pairs (name-value-list) */
+	OP_FIELD_STRING = 0x30,  /**< string field; aux indexes the program's
+	                          *   str_specs (quoting, escapes, permitted set) */
 	
 	/*=== Skipping (0x40-0x4F) ===*/
 	OP_SKIP_SPACE   = 0x40,  /**< Skip whitespace, 1+. This is what the
@@ -244,6 +246,18 @@ _Static_assert(sizeof(ln_instr_t) == LN_INSTR_SIZE,
 									  FMT_MODE in its low byte and 0=rfc3164 /
 									  1=rfc5424 in its high byte. */
 #define LN_INSTR_F_REPEAT_PERMIT 0x40 /**< repeat: option.permitMismatchInParser */
+/* OP_FIELD_STRING: the value may take the inline path. Unquoted, it ends at
+ * a space (or at a backslash when F_STR_BS). Quoted, it ends at the closing
+ * quote, which must be followed by a space or the end; a backslash (with
+ * F_STR_BS) or a doubled closing quote leaves it to the full rules. Set when
+ * every byte is permitted, dashIsEmpty is off and quoting is either off
+ * (F_STR_NOQUOTE) or "auto". The quote characters ride in the last two
+ * payload bytes (LN_STR_QBEGIN, LN_STR_QEND), after the field name. */
+#define LN_INSTR_F_STR_PLAIN   0x20
+#define LN_INSTR_F_STR_NOQUOTE 0x40
+#define LN_INSTR_F_STR_BS      0x80
+#define LN_STR_QBEGIN 58
+#define LN_STR_QEND   59
 /*
  * OP_STATIC_FIELD only ever carries LN_INSTR_F_KV_POOL, so the remaining bits
  * are free for it to reuse. This one shares its value with
