@@ -167,11 +167,20 @@ CASES = [
     ("ipv6-lead-compress",    "%f:ipv6% z",                 "::1 z"),
     ("ipv6-lead-compress-all","%f:ipv6% z",                 ":: z"),
     ("ipv6-mapped-v4",        "%f:ipv6% z",                 "::ffff:192.0.2.1 z"),
-    # Walker accepts a single hex nibble when two bytes remain ("c" in
-    # "client..."). Requiring two consumed bytes made @ip fail and a later
-    # hostname alternative match.
+    # A bare hex word is not an address: fewer than eight blocks need a
+    # "::". Neither engine takes the "c" of "client..." or "dead", so a
+    # later hostname alternative can match.
     ("ipv6-one-nibble",       "%f:ipv6%%r:rest%",           "client.example.test"),
     ("ipv6-one-nibble-eos",   "%f:ipv6%",                   "c"),
+    ("ipv6-hex-word",         "%f:ipv6%%r:rest%",           "dead z"),
+    ("ipv6-two-blocks",       "%f:ipv6%%r:rest%",           "cafe:1 z"),
+    ("ipv6-seven-blocks",     "%f:ipv6%%r:rest%",           "1:2:3:4:5:6:7 z"),
+    ("ipv6-six-v4",           "%f:ipv6% z",                 "0:0:0:0:0:ffff:192.0.2.1 z"),
+    ("ipv6-five-v4",          "%f:ipv6%%r:rest%",           "0:0:0:0:ffff:192.0.2.1 z"),
+    ("ipv6-abbrev-v4-full",   "%f:ipv6%%r:rest%",           "1:2:3:4:5::192.0.2.1 z"),
+    ("ipv6-abbrev-v4",        "%f:ipv6% z",                 "1:2:3:4::192.0.2.1 z"),
+    ("ipv6-hex-word-long",    "%f:ipv6%%r:rest%",           "deadbeefcafe0123456789abcdef z"),
+    ("ipv6-seven-long",       "%f:ipv6%%r:rest%",           "2001:0db8:85a3:0000:0000:8a2e:0370 z"),
     # The standard parser refuses a dotted tail that is not a full IPv4
     # address. TurboVM runs the same scan.
     ("ipv6-short-dotted",     "%f:ipv6%%r:rest%",           "12.3.4 z"),
@@ -189,6 +198,18 @@ CASES = [
     # a later literal "]" needs.
     ("ip-custom-mapped-v4",   "[%source_ip:@ip%]",          "[::ffff:192.0.2.1]",
      ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%"]),
+    ("ip-or-host-hexname", "to[%.:@x%] end", "to[dsthost.example] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-hexword", "to[%.:@x%] end", "to[ddd] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-hexword2", "to[%.:@x%] end", "to[dead] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-twoblocks", "to[%.:@x%] end", "to[cafe:1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-v6", "to[%.:@x%] end", "to[2001:db8::1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-v4", "to[%.:@x%] end", "to[192.0.2.1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
     ("mac48",                 "%f:mac48% z",                "00:11:22:33:44:55 z"),
     ("date-rfc3164",          "%f:date-rfc3164% z",         "Aug 10 12:00:00 z"),
     ("date-rfc5424",          "%f:date-rfc5424% z",         "2026-08-10T12:00:00Z z"),

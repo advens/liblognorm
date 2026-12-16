@@ -2280,62 +2280,116 @@ ipv6_block(const char *buf, size_t len, size_t i)
 	return i;
 }
 
-/* RFC 4291 section 2.2 text form, same acceptance as the standard
- * ipv6 parser: up to eight blocks, one "::", an optional trailing
- * dotted IPv4 part, no dangling single ':'. */
+/* The unrolled block scan is faster on x86-64 with gcc and clang. On
+ * AArch64 clang turns its last step into a conditional select, which
+ * makes the separator load wait for the digits; the plain loop is
+ * faster there. */
+#if defined(__x86_64__)
+#define IPV6_UNROLLED_BLOCK 1
+#else
+#define IPV6_UNROLLED_BLOCK 0
+#endif
+
+/* RFC 4291 section 2.2 text form, same grammar as the standard ipv6
+ * parser: eight blocks of one to four hex digits, or fewer with one
+ * "::", with an optional dotted IPv4 tail worth two blocks. A bare hex
+ * word ("dead", the "d" of "dsthost") is not an address. */
 static int
 parse_ipv6_exact(const char *buf, size_t len, size_t *out_len)
 {
+	const unsigned char *const s = (const unsigned char *)buf;
 	size_t i = 0;
-	size_t begin_block = 0;
-	int n_blocks = 0;
-	int had_abbrev = 0;
-	int j;
+	int groups = 0;
+	int abbrev = 0;
 
 	if (len < 2)
 		return -1;
-	if (!(ipv6_hex[(unsigned char)buf[0]] || (buf[0] == ':' && buf[1] == ':')))
-		return -1;
-
-	for (j = 0; j < 9; ++j) {
-		begin_block = i;
-		i = ipv6_block(buf, len, i);
-		n_blocks++;
-		if (i == len)
+	if (s[0] == ':') {
+		if (s[1] != ':')
+			return -1;
+		abbrev = 1;
+		i = 2;
+		if (i == len || !ipv6_hex[s[i]])
 			goto chk_ok;
-		if (buf[i] == '.') {
+	}
+
+	for (;;) {
+		const size_t grp = i;
+		unsigned char ch;
+
+		if (IPV6_UNROLLED_BLOCK && len - i >= 6) {
+			/* The block, its separator and the byte after it are
+			 * in the buffer: no bounds check per byte. */
+			if (!ipv6_hex[s[i]])
+				return -1;	/* empty block, or ':' left dangling */
+			if (!ipv6_hex[s[i + 1]])
+				i += 1;
+			else if (!ipv6_hex[s[i + 2]])
+				i += 2;
+			else if (!ipv6_hex[s[i + 3]])
+				i += 3;
+			else
+				i += 4;
+			ch = s[i];
+			if (ch == ':') {
+				if (++groups == 8)
+					break;
+				if (s[i + 1] == ':') {
+					if (abbrev)
+						return -1;
+					abbrev = 1;
+					i += 2;
+					if (i == len || !ipv6_hex[s[i]])
+						break;
+				} else {
+					i++;
+				}
+				continue;
+			}
+		} else {
+			i = ipv6_block(buf, len, i);
+			if (i == grp)
+				return -1;
+			if (i == len) {
+				groups++;
+				break;
+			}
+			ch = s[i];
+			if (ch == ':') {
+				if (++groups == 8)
+					break;
+				if (i + 1 < len && s[i + 1] == ':') {
+					if (abbrev)
+						return -1;
+					abbrev = 1;
+					i += 2;
+					if (i == len || !ipv6_hex[s[i]])
+						break;
+				} else {
+					i++;
+				}
+				continue;
+			}
+		}
+		if (ch == '.') {
 			size_t v4;
 
-			--n_blocks;
-			if (begin_block == 0)
+			if (groups + 2 > (abbrev ? 7 : 8))
 				return -1;
-			if (parse_ipv4(buf + begin_block, len - begin_block, &v4) != 0)
+			if (parse_ipv4(buf + grp, len - grp, &v4) != 0)
 				return -1;
-			i = begin_block + v4;
-			goto chk_ok;
+			i = grp + v4;
+			groups += 2;
+			break;
 		}
-		if (buf[i] != ':')
-			goto chk_ok;
-		if (n_blocks == 8)
-			goto chk_ok;
-		i++;
-		if (i == len)
-			goto chk_ok;
-		if (buf[i] == ':') {
-			if (had_abbrev)
-				return -1;
-			had_abbrev = 1;
-			if (++i == len)
-				goto chk_ok;
-		}
+		if (ipv6_hex[ch])
+			return -1;		/* five digits */
+		groups++;
+		break;
 	}
 
 chk_ok:
-	if (n_blocks > 8)
-		return -1;
-	if (had_abbrev && n_blocks >= 8)
-		return -1;
-	if (buf[i - 1] == ':' && buf[i - 2] != ':')
+	if (abbrev ? groups > 7 : groups != 8)
 		return -1;
 	*out_len = i;
 	return 0;
@@ -2346,9 +2400,10 @@ chk_ok:
  * within the window, it has no block longer than four digits, no ":::", at
  * most one "::" and fewer than eight blocks. Then the standard parser ends
  * it at the first byte that is not a hex digit or ':' (or at the end of a
- * trailing dotted IPv4 part), and only the first and last bytes need
- * checking. Anything else goes to the exact scan. The masks hold one bit
- * per byte.
+ * trailing dotted IPv4 part), and only the "::", the first and the last
+ * bytes need checking: fewer than eight blocks need a "::", and a dotted
+ * tail without one needs exactly six blocks before it. Anything else goes
+ * to the exact scan. The masks hold one bit per byte.
  */
 #if defined(LN_SIMD_NEON)
 static ALWAYS_INLINE void
@@ -2453,13 +2508,24 @@ ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
 		CCp = Cp & (Cp >> 1);
 		if ((CCp & (Cp >> 2)) || (CCp & (CCp - 1)))
 			return 1;
-		if (__builtin_popcount(Cp) - __builtin_popcount(CCp) >= 7)
-			return 1;
+		if (CCp == 0) {
+			/* six blocks and the IPv4 part, or exact scan */
+			if (__builtin_popcount(Cp) > 6)
+				return 1;
+			if (__builtin_popcount(Cp) < 6) {
+				*res = -1;
+				return 0;
+			}
+		} else if (__builtin_popcount(Cp) - 1 >= 6) {
+			return 1;		/* at most five blocks with "::" */
+		}
 		if (!(H & 1) && (Cp & 3) != 3) {
 			*res = -1;
 			return 0;
 		}
 		begin = 32u - (unsigned)__builtin_clz(Cp);
+		if (!((H >> begin) & 1))
+			return 1;		/* "::." ends before the dot */
 		if (parse_ipv4(buf + begin, len - begin, &v4) != 0) {
 			*res = -1;
 			return 0;
@@ -2473,6 +2539,10 @@ ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
 		return 1;			/* ":::" or a second "::" */
 	if (__builtin_popcount(C) - __builtin_popcount(CC) + 1 >= 8)
 		return 1;			/* block limits */
+	if (CC == 0) {
+		*res = -1;			/* fewer than eight blocks, no "::" */
+		return 0;
+	}
 	/* First byte: a hex digit or "::". */
 	if (!(H & 1) && (C & 3) != 3) {
 		*res = -1;

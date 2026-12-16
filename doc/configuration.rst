@@ -876,9 +876,12 @@ embedded IPv4 address (e.g. "::13.1.68.3"). Note that a
 **pure** IPv4 address ("13.1.68.3") is **not** valid and as
 such not recognized.
 
-To avoid false positives, there must be either a whitespace
-character after the IPv6 address or the end of string must be
-reached.
+The address must be complete: eight groups of one to four hex
+digits, or fewer groups with exactly one "::". A hex word or a
+partial address such as "dead", "cafe:1" or the "d" of "dsthost"
+is not recognized, so a later alternative (for example a host
+name) can match it. The address ends at the first character that
+cannot continue it.
 
 mac48
 #####
