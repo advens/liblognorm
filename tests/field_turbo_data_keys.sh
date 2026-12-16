@@ -14,6 +14,7 @@ test_def "$0" "keys read from the message are not field-name directives"
 
 export ln_opts='-oturbostrict'
 
+# shellcheck disable=SC2154 # test_out is set by exec.sh
 lacks() {
     if LC_ALL=C grep -a -q -- "$1" "$test_out"; then
         echo "FAIL: output carries $1"

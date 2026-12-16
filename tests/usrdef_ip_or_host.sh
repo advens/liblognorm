@@ -8,6 +8,11 @@ srcdir="${srcdir:-.}"
 test_def "$0" "a host name made of hex letters is not taken as an IPv6 address"
 
 for engine in walker turbo; do
+    # shellcheck disable=SC2154 # cmd is set by exec.sh
+    if [ "$engine" == "turbo" ] && ! "$cmd" -oturbostrict -V >/dev/null 2>&1; then
+        echo "built without TurboVM, skipping the turbo pass"
+        continue
+    fi
     if [ "$engine" == "turbo" ]; then
         export ln_opts='-oturbostrict'
     else

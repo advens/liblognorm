@@ -40,7 +40,8 @@ for opts in '' '-oturbostrict'; do
     fi
 done
 
-for ln_opts in '' '-oturbostrict'; do
+for opts in '' '-oturbostrict'; do
+    export ln_opts="$opts"
     # A parser shared with a rule that binds the name once is not affected
     reset_rules
     add_rule 'version=2'

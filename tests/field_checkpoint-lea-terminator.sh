@@ -1,9 +1,11 @@
 #!/bin/bash
 # added 2018-10-31 by Rainer Gerhards
 # This file is part of the liblognorm project, released under ASL 2.0
-. $srcdir/exec.sh
+srcdir="${srcdir:-.}"
+# shellcheck disable=SC1091
+. "$srcdir"/exec.sh
 
-test_def $0 "Checkpoint LEA parser"
+test_def "$0" "Checkpoint LEA parser"
 add_rule 'version=2'
 add_rule 'rule=:[ %{"name":"f", "type":"checkpoint-lea", "terminator": "]"}%]'
 
