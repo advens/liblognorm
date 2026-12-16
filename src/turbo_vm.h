@@ -193,6 +193,10 @@ typedef struct {
 	/* Set around a repeat parser-sub: a second add of the same name
 	 * fails the iteration instead of first-wins skip. */
 	uint8_t     fail_on_dup;
+
+	/* result->n_fields when the innermost running repeat subroutine
+	 * started: a failed iteration rolls n_fields back to it. */
+	uint8_t     sub_floor;
 } ln_vm_t;
 
 /*============================================================================

@@ -387,6 +387,7 @@ ln_vm_reset(ln_vm_t *vm)
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
 	vm->field_ctx_sp = 0;
+	vm->sub_floor = 0;
 	vm->result = NULL;
 	vm->instr_count = 0;
 	vm->backtrack_count = 0;
@@ -868,6 +869,20 @@ vm_commit_call(ln_vm_t *vm)
 	while (vm->fork_sp > 0
 	       && vm->forks[vm->fork_sp - 1].call_sp > vm->call_sp)
 		vm->fork_sp--;
+}
+
+/* Lowest field index a last-wins store may overwrite in place. Fields below
+ * it were stored before a point the VM can still roll n_fields back to (the
+ * latest fork, or the start of the running repeat iteration), and an
+ * overwrite would survive that rollback. */
+static inline uint32_t
+vm_field_floor(const ln_vm_t *vm)
+{
+	uint32_t floor = vm->sub_floor;
+
+	if (vm->fork_sp > 0 && vm->forks[vm->fork_sp - 1].n_fields > floor)
+		floor = vm->forks[vm->fork_sp - 1].n_fields;
+	return floor;
 }
 
 static int vm_repeat(ln_vm_t *vm, const ln_instr_t *inst);
@@ -1598,7 +1613,8 @@ vm_set_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 	full_name = vm_build_field_name(vm, name, &name_len);
 	if (!full_name || !full_name[0]) return true;
 
-	return ln_fast_set_string_static(vm->result, full_name, name_len, val, len) == 0;
+	return ln_fast_set_string_static(vm->result, vm_field_floor(vm),
+					 full_name, name_len, val, len) == 0;
 }
 
 /**
@@ -1637,7 +1653,8 @@ vm_set_null_field(ln_vm_t *vm, const char *name)
 	full_name = vm_build_field_name(vm, name, &name_len);
 	if (!full_name || !full_name[0]) return true;
 
-	return ln_fast_set_null_static(vm->result, full_name, name_len) == 0;
+	return ln_fast_set_null_static(vm->result, vm_field_floor(vm),
+				       full_name, name_len) == 0;
 }
 
 /**
@@ -2871,8 +2888,8 @@ json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, int *lower)
 	return 1;
 }
 
-/* The rule matched: a rewrite= value marked LN_FFIELD_SUPERSEDES replaces
- * the latest earlier field of the same name, as the walker's
+/* The rule matched: a value marked LN_FFIELD_SUPERSEDES replaces the
+ * latest earlier field of the same name, as the walker's
  * json_object_object_add() would have. The earlier field is removed, not
  * just unnamed: callers walk the fields by index (mmnormalize builds $! that
  * way) and would see an unnamed entry. The VM is done here, so no fork
@@ -3650,7 +3667,8 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 			if (name != NULL && fn_len != 0) {
 				name = ln_arena_strndup(vm->arena, name, fn_len);
 				if (name != NULL)
-					ln_fast_set_null_static(vm->result, name, fn_len);
+					ln_fast_set_null_static(vm->result,
+						vm_field_floor(vm), name, fn_len);
 			}
 			return 0;
 		}
@@ -3705,7 +3723,8 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 	if (name == NULL) return 0;
 	/* All empty: the standard parser stores null. */
 	if (val == NULL) {
-		ln_fast_set_null_static(vm->result, name, fn_len);
+		ln_fast_set_null_static(vm->result, vm_field_floor(vm),
+					name, fn_len);
 		return 0;
 	}
 	/* libfastjson accepts single-quoted keys/strings. Store those via a
@@ -4832,7 +4851,7 @@ vm_exec_instr(ln_vm_t *vm)
 							    + inst->data.kv_pool.val_off;
 
 					if (annot)
-						ln_fast_set_string_static(vm->result, k,
+						ln_fast_set_string_static(vm->result, vm_field_floor(vm), k,
 								inst->aux, v,
 								inst->data.kv_pool.val_len);
 					else
@@ -4845,7 +4864,7 @@ vm_exec_instr(ln_vm_t *vm)
 					(uint32_t)strlen(inst->data.kv.val);
 
 				if (annot)
-					ln_fast_set_string_static(vm->result,
+					ln_fast_set_string_static(vm->result, vm_field_floor(vm),
 							inst->data.kv.key, inst->aux,
 							inst->data.kv.val, vlen);
 				else
@@ -5010,7 +5029,7 @@ vm_exec_instr(ln_vm_t *vm)
  * interpreter even when the outer loop is computed-goto.
  */
 static int
-vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
+vm_exec_sub_run(ln_vm_t *vm, uint32_t target_pc)
 {
 	uint8_t call0 = (uint8_t)vm->call_sp;
 	uint8_t fork0 = (uint8_t)vm->fork_sp;
@@ -5059,6 +5078,18 @@ vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
 		}
 	}
 	return 0;
+}
+
+static int
+vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
+{
+	const uint8_t floor0 = vm->sub_floor;
+	int r;
+
+	vm->sub_floor = vm->result ? vm->result->n_fields : 0;
+	r = vm_exec_sub_run(vm, target_pc);
+	vm->sub_floor = floor0;
+	return r;
 }
 
 /*
@@ -5363,6 +5394,7 @@ ln_vm_exec(ln_vm_t *vm, const ln_program_t *prog,
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
 	vm->field_ctx_sp = 0;
+	vm->sub_floor = 0;
 	vm->result = result;
 	vm->instr_count = 0;
 	vm->backtrack_count = 0;
@@ -6290,7 +6322,7 @@ ln_vm_continue(ln_vm_t *vm)
 
 				if (full != NULL && full[0] != '\0') {
 					if (inst->flags & LN_INSTR_F_ANNOT)
-						ln_fast_set_string_static(vm->result, full,
+						ln_fast_set_string_static(vm->result, vm_field_floor(vm), full,
 									  nlen, val, vlen);
 					else
 						ln_fast_add_string_static(vm->result, full,
