@@ -1,10 +1,12 @@
 #!/bin/bash
 # added 2015-06-23 by Rainer Gerhards
 # This file is part of the liblognorm project, released under ASL 2.0
-. $srcdir/exec.sh
+srcdir="${srcdir:-.}"
+# shellcheck disable=SC1091
+. "$srcdir"/exec.sh
 
 add_rule 'version=2'
-test_def $0 "IPv6 parser"
+test_def "$0" "IPv6 parser"
 add_rule 'rule=:%f:ipv6%'
 
 # examples from RFC4291, sect. 2.2
@@ -49,6 +51,21 @@ assert_output_json_eq '{ "originalmsg": ":0:0:0:0:0:0:1", "unparsed-data": ":0:0
 
 execute '0:0:0:0:0:0:0:' # missing last digit
 assert_output_json_eq '{ "originalmsg": "0:0:0:0:0:0:0:", "unparsed-data": "0:0:0:0:0:0:0:" }'
+
+execute 'dead' # bare hex word
+assert_output_json_eq '{ "originalmsg": "dead", "unparsed-data": "dead" }'
+
+execute 'cafe:1' # two blocks, no ::
+assert_output_json_eq '{ "originalmsg": "cafe:1", "unparsed-data": "cafe:1" }'
+
+execute '1:2:3:4:5:6:7' # seven blocks, no ::
+assert_output_json_eq '{ "originalmsg": "1:2:3:4:5:6:7", "unparsed-data": "1:2:3:4:5:6:7" }'
+
+execute '0:0:0:0:ffff:13.1.68.3' # five blocks and IPv4, no ::
+assert_output_json_eq '{ "originalmsg": "0:0:0:0:ffff:13.1.68.3", "unparsed-data": "0:0:0:0:ffff:13.1.68.3" }'
+
+execute '12345::1' # block of five digits
+assert_output_json_eq '{ "originalmsg": "12345::1", "unparsed-data": "12345::1" }'
 
 execute '13.1.68.3' # pure IPv4 address
 assert_output_json_eq '{ "originalmsg": "13.1.68.3", "unparsed-data": "13.1.68.3" }'

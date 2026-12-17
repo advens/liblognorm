@@ -861,19 +861,26 @@ static int test_vm_field_ipv6(void)
     TEST_ASSERT(r != LN_VM_OK, "ipv6 missing first digit refuses");
     teardown_vm(&vm, &arena);
 
-    /* One hex nibble if two bytes remain. Walker ISO IPv6 does this. */
+    /* A bare hex word is not an address: fewer than eight blocks need
+     * "::", on both engines. */
     setup_vm(&vm, &arena, &result);
     r = ln_vm_exec(&vm, &prog, "cx", 2, &result);
-    TEST_ASSERT_EQ(r, LN_VM_OK, "ipv6 one-nibble match");
-    f = find_field(&result, "src_ip");
-    TEST_ASSERT(f != NULL, "one-nibble field found");
-    val = field_str(f, &vlen);
-    TEST_ASSERT(vlen == 1 && memcmp(val, "c", 1) == 0, "ipv6 one-nibble value");
+    TEST_ASSERT(r != LN_VM_OK, "ipv6 one nibble refuses");
     teardown_vm(&vm, &arena);
 
     setup_vm(&vm, &arena, &result);
-    r = ln_vm_exec(&vm, &prog, "c", 1, &result);
-    TEST_ASSERT(r != LN_VM_OK, "ipv6 one-nibble at eos refuses");
+    r = ln_vm_exec(&vm, &prog, "dead", 4, &result);
+    TEST_ASSERT(r != LN_VM_OK, "ipv6 hex word refuses");
+    teardown_vm(&vm, &arena);
+
+    setup_vm(&vm, &arena, &result);
+    r = ln_vm_exec(&vm, &prog, "1:2:3:4:5:6:7:8", 15, &result);
+    TEST_ASSERT_EQ(r, LN_VM_OK, "ipv6 eight blocks match");
+    f = find_field(&result, "src_ip");
+    TEST_ASSERT(f != NULL, "eight blocks field found");
+    val = field_str(f, &vlen);
+    TEST_ASSERT(vlen == 15 && memcmp(val, "1:2:3:4:5:6:7:8", 15) == 0,
+                "ipv6 eight blocks value");
     teardown_vm(&vm, &arena);
     return 1;
 }
@@ -1030,8 +1037,8 @@ static int test_vm_call_commits_forks(void)
     int r;
 
     setup_vm(&vm, &arena, &result);
-    r = ln_vm_exec(&vm, &prog, "client attempted", 16, &result);
-    TEST_ASSERT(r != LN_VM_OK, "committed ipv6 nibble must not retry word");
+    r = ln_vm_exec(&vm, &prog, "fe80::1x attempted", 18, &result);
+    TEST_ASSERT(r != LN_VM_OK, "committed ipv6 prefix must not retry word");
     teardown_vm(&vm, &arena);
 
     setup_vm(&vm, &arena, &result);

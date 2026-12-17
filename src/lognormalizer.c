@@ -45,6 +45,9 @@
 #include "liblognorm.h"
 #include "lognorm.h"
 #include "enc.h"
+#ifdef ENABLE_TURBO
+#include "lognorm-turbo.h"
+#endif
 
 /* we need to turn off this warning, as it also comes up in C99 mode, which
  * we use.
@@ -183,27 +186,30 @@ read_line(FILE *fp)
 	size_t line_capacity = DEFAULT_LINE_SIZE;
 	char *line = NULL;
 	size_t line_len = 0;
-	int ch = 0;
-	do {
-		ch = fgetc(fp);
-		if (ch == EOF) break;
-		if (line == NULL) {
-			line = malloc(line_capacity);
-		} else if (line_len == line_capacity) {
-			line_capacity *= 2;
-			line = realloc(line, line_capacity);
+	int ch;
+
+	while ((ch = fgetc(fp)) != EOF) {
+		/* keep one byte for the terminator */
+		if (line == NULL || line_len + 1 == line_capacity) {
+			if (line != NULL)
+				line_capacity *= 2;
+			char *const grown = realloc(line, line_capacity);
+			if (grown == NULL) {
+				fprintf(stderr, "Couldn't allocate working-buffer for log-line\n");
+				free(line);
+				return NULL;
+			}
+			line = grown;
 		}
-		if (line == NULL) {
-			fprintf(stderr, "Couldn't allocate working-buffer for log-line\n");
-			return NULL;
-		}
-		line[line_len++] = ch;
-	} while(ch != '\n');
+		if (ch == '\n')
+			break;
+		line[line_len++] = (char)ch;
+	}
 
 	if (line != NULL) {
-		line[--line_len] = '\0';
-		if(line_len > 0 && line[line_len - 1] == '\r')
-			line[--line_len] = '\0';
+		if (line_len > 0 && line[line_len - 1] == '\r')
+			--line_len;
+		line[line_len] = '\0';
 	}
 	return line;
 }
@@ -242,8 +248,6 @@ normalize(void)
 
 			line_len = (ssize_t)strlen(line);
 			++line_nbr;
-
-			if (line_len == 0) { free(line); line = NULL; continue; }
 
 			if(verbose > 0)
 				fprintf(stderr, "To normalize: '%s'\n", line);
@@ -570,6 +574,15 @@ int main(int argc, char *argv[])
 			exit(1);
 		}
 	}
+
+#ifdef ENABLE_TURBO
+	/* Strict mode is for checking TurboVM itself: say when the rulebase
+	 * did not compile, since every line then goes to the standard parser. */
+	if((ln_getCtxOpts(ctx) & LN_CTXOPT_TURBO_STRICT)
+	   && !ln_turbo_is_available(ctx))
+		fprintf(stderr, "turbo: rulebase not compiled, "
+			"using the standard parser\n");
+#endif
 
 	if(verbose > 0)
 		fprintf(stderr, "number of tree nodes: %d\n", ctx->nNodes);

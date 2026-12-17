@@ -69,6 +69,8 @@ typedef enum {
 	OP_FIELD_DATE   = 0x2D,  /**< Extract date/timestamp */
 	OP_FIELD_REGEX  = 0x2E,  /**< Extract via regex (external) */
 	OP_FIELD_NAME_VALUE = 0x2F, /**< Parse name=value pairs (name-value-list) */
+	OP_FIELD_STRING = 0x30,  /**< string field; aux indexes the program's
+	                          *   str_specs (quoting, escapes, permitted set) */
 	
 	/*=== Skipping (0x40-0x4F) ===*/
 	OP_SKIP_SPACE   = 0x40,  /**< Skip whitespace, 1+. This is what the
@@ -77,13 +79,9 @@ typedef enum {
 							  *   space there, so the VM fails on an empty
 							  *   run.  It is NOT a 0+ skip, whatever the
 							  *   name suggests. */
-	OP_SKIP_SPACE1  = 0x41,  /**< Skip whitespace, 1+, and never store it.
-							  *   That is the one difference from
-							  *   OP_SKIP_SPACE, which honours
-							  *   LN_INSTR_F_STORE and keeps the matched run
-							  *   as a field value.  The compiler does not
-							  *   emit this opcode; the dispatch table and
-							  *   disassembler still carry it. */
+	OP_SKIP_SPACE0  = 0x41,  /**< Skip whitespace, 0+, and never store it.
+							  *   rest{"trim":"leading"} compiles to this
+							  *   opcode followed by OP_FIELD_REST. */
 	OP_SKIP_N       = 0x42,  /**< Skip N bytes */
 	OP_SKIP_TO      = 0x43,  /**< Skip to char (not including) */
 	OP_SKIP_PAST    = 0x44,  /**< Skip past char (including) */
@@ -95,6 +93,9 @@ typedef enum {
 	OP_STATIC_FIELD = 0x52,  /**< Add static key=value field from annotation.
 							  *   Layout: data.kv.key[30] + data.kv.val[30],
 							  *   aux = key length. Value is null-terminated. */
+	OP_FIELD_XF     = 0x53,  /**< Apply the LN_XF_* transforms in aux to
+							  *   the string field the previous parser
+							  *   stored, when its name is data.str. */
 	
 	/*=== Field Context (0x58-0x5F) - for ".." substitution ===*/
 	OP_CTX_PUSH     = 0x58,  /**< Push field name context for custom types */
@@ -125,6 +126,18 @@ typedef enum {
                               *   flags LN_INSTR_F_REPEAT_PERMIT =
                               *   permitMismatchInParser; aux bit0 =
                               *   failOnDuplicate. */
+	OP_FIELD_XML    = 0x7A,  /**< XML document, stored as a JSON object.
+	                         *   Emitted only when FEATURE_XML is on. */
+	OP_BIND         = 0x7B,  /**< Around a binding of a name its rule binds
+	                         *   twice: without flags it marks where the
+	                         *   binding starts, with LN_INSTR_F_BIND_END it
+	                         *   stamps the fields the binding stored. With
+	                         *   LN_INSTR_F_BODY_START it opens a type body
+	                         *   that ends in OP_KEEP_LAST. */
+	OP_KEEP_LAST    = 0x7C,  /**< Before OP_MATCH (or OP_RET of a type body)
+	                         *   of a rule that binds a name twice: keep the
+	                         *   fields of the last binding of the name in
+	                         *   data.str, drop the others. */
 
 	/*=== Debug (0xF0-0xFF) ===*/
 	OP_NOP          = 0xF0,  /**< No operation */
@@ -175,7 +188,7 @@ typedef struct {
 			uint8_t  delim;    /**< Delimiter char (single-character set) */
 			uint8_t  ass;      /**< Assignator char (for name-value-list) */
 			uint8_t  ignore_ws;/**< name-value-list: trim surrounding whitespace */
-			uint8_t  _pad[1];
+			uint8_t  unescape; /**< name-value-list: unescape quoted values */
 		} char_to;
 
 		/* Field with a multi-byte delimiter string (OP_FIELD_STR_TO).
@@ -242,6 +255,32 @@ _Static_assert(sizeof(ln_instr_t) == LN_INSTR_SIZE,
 									  FMT_MODE in its low byte and 0=rfc3164 /
 									  1=rfc5424 in its high byte. */
 #define LN_INSTR_F_REPEAT_PERMIT 0x40 /**< repeat: option.permitMismatchInParser */
+#define LN_INSTR_F_SKIPEMPTY 0x40  /**< OP_FIELD_JSON: json:skipempty */
+/* OP_FIELD_STRING: the value may take the inline path. Unquoted, it ends at
+ * a space (or at a backslash when F_STR_BS). Quoted, it ends at the closing
+ * quote, which must be followed by a space or the end; a backslash (with
+ * F_STR_BS) or a doubled closing quote leaves it to the full rules. Set when
+ * every byte is permitted, dashIsEmpty is off and quoting is either off
+ * (F_STR_NOQUOTE) or "auto". The quote characters ride in the last two
+ * payload bytes (LN_STR_QBEGIN, LN_STR_QEND), after the field name. */
+#define LN_INSTR_F_STR_PLAIN   0x20
+#define LN_INSTR_F_STR_NOQUOTE 0x40
+#define LN_INSTR_F_STR_BS      0x80
+#define LN_STR_QBEGIN 58
+#define LN_STR_QEND   59
+#define LN_INSTR_F_BIND_END  0x01  /**< OP_BIND: end of the binding */
+#define LN_INSTR_F_BODY_START 0x02 /**< OP_BIND: start of a type body whose
+				    *  rules bind a name twice; records
+				    *  n_fields for its OP_KEEP_LAST */
+#define LN_INSTR_F_IN_BODY   0x01  /**< OP_KEEP_LAST: before the OP_RET of a
+				    *  type body, not the OP_MATCH of a rule */
+#define LN_INSTR_F_COMPACT   0x02  /**< OP_KEEP_LAST: the last one of the rule,
+				    *  removes the dropped fields */
+#define LN_INSTR_F_EXACT     0x04  /**< OP_KEEP_LAST: every binding of the name
+				    *  stores a scalar, no "name.member" field */
+#define LN_INSTR_F_REBOUND   0x01  /**< OP_CTX_PUSH: a binding of a name its
+				    *  rule binds twice, stored even when the
+				    *  name is already there */
 /*
  * OP_STATIC_FIELD only ever carries LN_INSTR_F_KV_POOL, so the remaining bits
  * are free for it to reuse. This one shares its value with

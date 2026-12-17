@@ -25,6 +25,8 @@
 #include "annot.h"
 #include "internal.h"
 #include "parser.h"
+#include "rewrite.h"
+#include "transform.h"
 #include "helpers.h"
 #ifdef ENABLE_TURBO
 #include "turbo.h"
@@ -85,7 +87,7 @@ static struct ln_parser_info parser_lookup_table[] = {
 	PARSER_ENTRY_NO_DATA("ipv6", IPv6, 4),
 	PARSER_ENTRY_NO_DATA("word", Word, 32),
 	PARSER_ENTRY_NO_DATA("alpha", Alpha, 32),
-	PARSER_ENTRY_NO_DATA("rest", Rest, 255),
+	PARSER_ENTRY("rest", Rest, 255),
 	PARSER_ENTRY("op-quoted-string", OpQuotedString, 64),
 	PARSER_ENTRY_NO_DATA("quoted-string", QuotedString, 64),
 	PARSER_ENTRY_NO_DATA("date-iso", ISODate, 8),
@@ -103,7 +105,10 @@ static struct ln_parser_info parser_lookup_table[] = {
 	PARSER_ENTRY("string-to", StringTo, 32),
 	PARSER_ENTRY("char-to", CharTo, 32),
 	PARSER_ENTRY("char-sep", CharSeparated, 32),
-	PARSER_ENTRY("string", String, 32)
+	PARSER_ENTRY("string", String, 32),
+#ifdef FEATURE_XML
+	PARSER_ENTRY_NO_DATA("xml", XML, 4),
+#endif
 };
 #define NPARSERS (sizeof(parser_lookup_table)/sizeof(struct ln_parser_info))
 #define DFLT_USR_PARSER_PRIO 30000 /**< default priority if user has not specified it */
@@ -202,6 +207,42 @@ ln_pdagClearVisited(ln_ctx ctx)
  * contain many parser instances.
  * @return parser node ptr or NULL (on error)
  */
+/* "decode": "mime", "mime|lower", ...: transforms of the string value a
+ * named field stores. A custom type and "." store an object, "-" stores
+ * nothing, so they take no transform. */
+static int
+pdagParseDecode(ln_ctx ctx, json_object *const json, const prsid_t prsid,
+	const char *const name, uint8_t *const xf)
+{
+	const char *s, *err = NULL;
+	size_t i = 0, len;
+
+	if(!json_object_is_type(json, json_type_string)) {
+		ln_errprintf(ctx, 0, "decode: expects a string such as \"mime\"");
+		return -1;
+	}
+	if(prsid == PRS_CUSTOM_TYPE || name == NULL || !strcmp(name, ".")) {
+		ln_errprintf(ctx, 0, "decode: only a named field of a built-in "
+			"type can be decoded");
+		return -1;
+	}
+	s = json_object_get_string(json);
+	len = strlen(s);
+	while(i <= len) {
+		size_t e = i;
+
+		while(e < len && s[e] != '|')
+			++e;
+		if(ln_xf_add(xf, s + i, e - i, &err) != 0) {
+			ln_errprintf(ctx, 0, "decode: %s: '%.*s'", err,
+				(int)(e - i), s + i);
+			return -1;
+		}
+		i = e + 1;
+	}
+	return 0;
+}
+
 ln_parser_t*
 ln_newParser(ln_ctx ctx,
 	json_object *prscnf)
@@ -215,6 +256,7 @@ ln_newParser(ln_ctx ctx,
 	const char *textconf = json_object_to_json_string(prscnf);
 	int assignedPrio = DFLT_USR_PARSER_PRIO;
 	int parserPrio;
+	uint8_t xf = 0;
 
 	json_object_object_get_ex(prscnf, "type", &json);
 	if(json == NULL) {
@@ -251,6 +293,14 @@ ln_newParser(ln_ctx ctx,
 	if(json != NULL) {
 		assignedPrio = json_object_get_int(json);
 	}
+
+	if(json_object_object_get_ex(prscnf, "decode", &json)) {
+		if(pdagParseDecode(ctx, json, prsid, name, &xf) != 0) {
+			free((void*)name);
+			goto done;
+		}
+		json_object_object_del(prscnf, "decode");
+	}
 	LN_DBGPRINTF(ctx, "assigned priority is %d", assignedPrio);
 
 	/* we need to remove already processed items from the config, so
@@ -272,6 +322,7 @@ ln_newParser(ln_ctx ctx,
 	node->prio = ((assignedPrio << 8) & 0xffffff00) | (parserPrio & 0xff);
 	node->name = name;
 	node->prsid = prsid;
+	node->xf = xf;
 	node->conf = strdup(textconf);
 	if(prsid == PRS_CUSTOM_TYPE) {
 		node->custType = custType;
@@ -343,6 +394,10 @@ ln_pdagDelete(struct ln_pdag *const __restrict__ pdag)
 	free(pdag->parsers);
 	free((void*)pdag->rb_id);
 	free((void*)pdag->rb_file);
+	for(unsigned k = 0 ; k < pdag->nDupNames ; ++k)
+		free(pdag->dupNames[k]);
+	free(pdag->dupNames);
+	free(pdag->dupNested);
 	free(pdag);
 done:	return;
 }
@@ -526,6 +581,259 @@ done:	return;
  * Optimize the pdag.
  * This includes all components.
  */
+/*
+ * Names a rule binds more than once.
+ *
+ * A rule binds a name with a named field (a custom type included) and with
+ * a custom type it merges with "." (the names its body binds). A name bound
+ * twice is reported at load time, and the rule keeps the last binding, on
+ * both engines: the parsers that bind it are flagged (rebound), and the
+ * terminal node of the rule lists the names (dupNames). The walker stores a
+ * rule's fields last to first, so a flagged store keeps a name already
+ * there; TurboVM drops the earlier bindings before the rule matches. Keys a
+ * "." parser reads from the message (name-value-list, json, ...) are not
+ * known at load time and are not covered here.
+ */
+struct bind_names {
+	const char **v;
+	unsigned char *nested;	/* a binding of the name may store members */
+	size_t n;
+	size_t max;
+};
+
+static int
+bindNamesAdd(struct bind_names *const bn, const char *const name, const int nested)
+{
+	for(size_t k = 0 ; k < bn->n ; ++k)
+		if(!strcmp(bn->v[k], name)) {
+			bn->nested[k] |= nested;
+			return 0;
+		}
+	if(bn->n == bn->max) {
+		const size_t max = bn->max ? 2 * bn->max : 8;
+		const char **const v = realloc(bn->v, max * sizeof(*v));
+		if(v == NULL)
+			return -1;
+		bn->v = v;
+		unsigned char *const nv = realloc(bn->nested, max);
+		if(nv == NULL)
+			return -1;
+		bn->nested = nv;
+		bn->max = max;
+	}
+	bn->nested[bn->n] = nested;
+	bn->v[bn->n++] = name;
+	return 0;
+}
+
+static void
+bindNamesFree(struct bind_names *const bn)
+{
+	free(bn->v);
+	free(bn->nested);
+}
+
+/* A named parser whose value is a string or a number, never an object or
+ * an array. */
+static int
+storesScalar(const ln_parser_t *const prs)
+{
+	static const char *const structured[] = { "repeat", "cisco-interface-spec",
+		"json", "cee-syslog", "cef", "v2-iptables", "name-value-list",
+		"checkpoint-lea", "xml" };
+	const char *name;
+
+	if(prs->prsid == PRS_CUSTOM_TYPE || prs->prsid >= NPARSERS)
+		return 0;
+	name = parser_lookup_table[prs->prsid].name;
+	for(size_t k = 0 ; k < sizeof(structured) / sizeof(structured[0]) ; ++k)
+		if(!strcmp(name, structured[k]))
+			return 0;
+	return 1;
+}
+
+static int
+bindNamesHas(const struct bind_names *const bn, const char *const name)
+{
+	for(size_t k = 0 ; k < bn->n ; ++k)
+		if(!strcmp(bn->v[k], name))
+			return 1;
+	return 0;
+}
+
+static int bindingNames(ln_ctx ctx, const ln_parser_t *prs,
+	struct bind_names *bn, int depth);
+
+/* Every top-level name some alternative of a type body binds. */
+static int
+typeNames(ln_ctx ctx, struct ln_pdag *const dag, struct bind_names *const bn,
+	const int depth)
+{
+	if(dag == NULL)
+		return 0;
+	for(int i = 0 ; i < dag->nparsers ; ++i) {
+		if(bindingNames(ctx, &dag->parsers[i], bn, depth) != 0
+		   || typeNames(ctx, dag->parsers[i].node, bn, depth) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* The top-level names a parser binds. Types nested deeper than the limit
+ * (a type using itself) are not followed. */
+static int
+bindingNames(ln_ctx ctx, const ln_parser_t *const prs, struct bind_names *const bn,
+	const int depth)
+{
+	if(prs->name == NULL || !strcmp(prs->name, "-"))
+		return 0;
+	if(strcmp(prs->name, "."))
+		return bindNamesAdd(bn, prs->name, !storesScalar(prs));
+	if(prs->prsid != PRS_CUSTOM_TYPE || depth >= 16
+	   || prs->custType < 0 || prs->custType >= ctx->nTypes)
+		return 0;
+	return typeNames(ctx, ctx->type_pdags[prs->custType].pdag, bn, depth + 1);
+}
+
+struct bind_path {
+	ln_parser_t **v;
+	size_t n;
+	size_t max;
+};
+
+static void
+reportDupName(ln_ctx ctx, const struct ln_pdag *const dag, const char *const name)
+{
+	const char *const file = ctx->conf_file;
+	const unsigned int line = ctx->conf_ln_nbr;
+
+	/* report against the rule, not the line read last */
+	if(dag->rb_file != NULL) {
+		ctx->conf_file = dag->rb_file;
+		ctx->conf_ln_nbr = dag->rb_lineno;
+	}
+	ln_errprintf(ctx, 0, "rule binds field '%s' more than once, "
+		"the last value is kept", name);
+	ctx->conf_file = file;
+	ctx->conf_ln_nbr = line;
+}
+
+/* Check the rule that ends at terminal node dag. */
+static int
+checkRuleBindings(ln_ctx ctx, struct ln_pdag *const dag,
+	const struct bind_path *const path)
+{
+	struct bind_names *bn;
+	struct bind_names dup = { NULL, NULL, 0, 0 };
+	int r = 0;
+
+	if(path->n < 2)
+		return 0;
+	if((bn = calloc(path->n, sizeof(*bn))) == NULL)
+		return -1;
+	for(size_t k = 0 ; k < path->n ; ++k) {
+		if(bindingNames(ctx, path->v[k], &bn[k], 0) != 0) {
+			r = -1;
+			goto done;
+		}
+	}
+	for(size_t k = 0 ; k < path->n ; ++k) {
+		for(size_t i = 0 ; i < bn[k].n ; ++i) {
+			const char *const name = bn[k].v[i];
+
+			if(bindNamesHas(&dup, name))
+				continue;
+			for(size_t m = k + 1 ; m < path->n ; ++m) {
+				if(bindNamesHas(&bn[m], name)) {
+					if(bindNamesAdd(&dup, name, 0) != 0) {
+						r = -1;
+						goto done;
+					}
+					reportDupName(ctx, dag, name);
+					break;
+				}
+			}
+		}
+	}
+	if(dup.n == 0)
+		goto done;
+	if((dag->dupNames = calloc(dup.n, sizeof(char *))) == NULL
+	   || (dag->dupNested = calloc(dup.n, 1)) == NULL) {
+		r = -1;
+		goto done;
+	}
+	for(size_t k = 0 ; k < path->n ; ++k)
+		for(size_t i = 0 ; i < bn[k].n ; ++i)
+			if(bindNamesHas(&dup, bn[k].v[i])) {
+				path->v[k]->rebound = 1;
+				bindNamesAdd(&dup, bn[k].v[i], bn[k].nested[i]);
+			}
+	for(size_t i = 0 ; i < dup.n ; ++i) {
+		if((dag->dupNames[i] = strdup(dup.v[i])) == NULL) {
+			r = -1;
+			goto done;
+		}
+		dag->dupNested[i] = dup.nested[i];
+		dag->nDupNames++;
+	}
+done:
+	for(size_t k = 0 ; k < path->n ; ++k)
+		bindNamesFree(&bn[k]);
+	free(bn);
+	bindNamesFree(&dup);
+	return r;
+}
+
+static int
+checkBindings(ln_ctx ctx, struct ln_pdag *const dag, struct bind_path *const path,
+	const int depth)
+{
+	if(dag == NULL || depth > 4096)
+		return 0;
+	if(dag->flags.isTerminal && !dag->flags.bindsChecked) {
+		dag->flags.bindsChecked = 1;
+		if(checkRuleBindings(ctx, dag, path) != 0)
+			return -1;
+	}
+	for(int i = 0 ; i < dag->nparsers ; ++i) {
+		ln_parser_t *const prs = &dag->parsers[i];
+		const int binds = prs->name != NULL && strcmp(prs->name, "-");
+
+		if(binds) {
+			if(path->n == path->max) {
+				const size_t max = path->max ? 2 * path->max : 16;
+				ln_parser_t **const v = realloc(path->v, max * sizeof(*v));
+				if(v == NULL)
+					return -1;
+				path->v = v;
+				path->max = max;
+			}
+			path->v[path->n++] = prs;
+		}
+		const int r = checkBindings(ctx, prs->node, path, depth + 1);
+		if(binds)
+			path->n--;
+		if(r != 0)
+			return r;
+	}
+	return 0;
+}
+
+static void
+ln_pdagCheckBindings(ln_ctx ctx)
+{
+	struct bind_path path = { NULL, 0, 0 };
+	int r = 0;
+
+	for(int i = 0 ; i < ctx->nTypes && r == 0 ; ++i)
+		r = checkBindings(ctx, ctx->type_pdags[i].pdag, &path, 0);
+	if(r == 0)
+		r = checkBindings(ctx, ctx->pdag, &path, 0);
+	if(r != 0)
+		ln_errprintf(ctx, 0, "out of memory while checking field bindings");
+	free(path.v);
+}
+
 int
 ln_pdagOptimize(ln_ctx ctx)
 {
@@ -541,6 +849,7 @@ ln_pdagOptimize(ln_ctx ctx)
 	ln_pdagComponentOptimize(ctx, ctx->pdag);
 	LN_DBGPRINTF(ctx, "finished optimizing main pdag component");
 	ln_pdagComponentSetIDs(ctx, ctx->pdag, "");
+	ln_pdagCheckBindings(ctx);
 LN_DBGPRINTF(ctx, "---AFTER OPTIMIZATION------------------");
 ln_displayPDAG(ctx);
 LN_DBGPRINTF(ctx, "=======================================");
@@ -1321,8 +1630,13 @@ addUnparsedField(ln_ctx ctx, const char *str, const size_t strLen, const size_t 
 	struct json_object *value;
 
 	CHKR(addOriginalMsg(str, strLen, json));
-	
-	value = json_object_new_string(str + offs);
+
+	/* str is a length, not a C string. json_object_new_string() would
+	 * strlen() past a buffer that is not NUL-terminated. */
+	{
+		const size_t from = (offs > strLen) ? strLen : offs;
+		value = json_object_new_string_len(str + from, strLen - from);
+	}
 	if (value == NULL) {
 		goto done;
 	}
@@ -1366,6 +1680,22 @@ checkDuplicate(const ln_parser_t *const prs,
 	return r;
 }
 
+/* Store a named parser's value. A name is normally new in its object, so
+ * the key scan is skipped. When the rule may bind the name more than once
+ * (rebound), the walker stores the rule's fields last to first: a name
+ * already there was bound later, and that value is kept. */
+static void
+addParsedField(struct json_object *const json, const ln_parser_t *const prs,
+	struct json_object *const val)
+{
+	if(prs->rebound && json_object_object_get_ex(json, prs->name, NULL)) {
+		json_object_put(val);
+		return;
+	}
+	json_object_object_add_ex(json, prs->name, val,
+		JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+}
+
 /* Do some fixup to the json that we cannot do on a lower layer */
 static int
 fixJSON(struct ln_pdag *dag,
@@ -1385,6 +1715,19 @@ fixJSON(struct ln_pdag *dag,
 		goto done;
 	}
 
+	if(prs->xf && *value != NULL
+	   && json_object_is_type(*value, json_type_string)) {
+		struct json_object *const xfv = ln_xf_new_string(prs->xf,
+			json_object_get_string(*value),
+			(size_t)json_object_get_string_len(*value));
+
+		/* Out of memory: the value is stored as it was read. */
+		if(xfv != NULL) {
+			json_object_put(*value);
+			*value = xfv;
+		}
+	}
+
 	if(prs->name ==  NULL) {
 		if (*value != NULL) {
 			/* Free the unneeded value */
@@ -1392,6 +1735,31 @@ fixJSON(struct ln_pdag *dag,
 		}
 		*value = NULL;
 	} else if(prs->name[0] == '.' && prs->name[1] == '\0') {
+		/* only an inlined %.:json% object is renamed. Other inlined
+		 * parsers (custom types; CEF and name-value-list, which rewrite
+		 * their keys while they store them) keep their fields here */
+		const struct ln_rw_tab *rtab = (prs->prsid == LN_PRSID_JSON)
+			? ln_rewrite_tab_for_parser(dag->ctx, prs) : NULL;
+		if (rtab != NULL && json_object_get_type(*value) == json_type_object) {
+			if (ln_rewrite_merge(json, *value, rtab, failOnDuplicate) != 0) {
+				json_object_put(*value);
+				*value = NULL;
+				goto done;
+			}
+			json_object_put(*value);
+			*value = NULL;
+			r = 0;
+			goto done;
+		}
+		if (rtab != NULL) {
+			/* Top-level array (or scalar): no object key to rename.
+			 * Drop it, matching the turbo walker, which only keeps
+			 * mapped leaves. */
+			json_object_put(*value);
+			*value = NULL;
+			r = 0;
+			goto done;
+		}
 		if(json_object_get_type(*value) == json_type_object) {
 			struct json_object_iterator it = json_object_iter_begin(*value);
 			struct json_object_iterator itEnd = json_object_iter_end(*value);
@@ -1405,8 +1773,18 @@ fixJSON(struct ln_pdag *dag,
 					*value = NULL;
 					goto done;
 				}
-				json_object_get(val);
-				json_object_object_add(json, key, val);
+				if(prs->rebound) {
+					/* stored last to first: a name already
+					 * there was bound later in the rule */
+					if(!json_object_object_get_ex(json, key, NULL)) {
+						json_object_get(val);
+						json_object_object_add_ex(json, key, val,
+							JSON_C_OBJECT_ADD_KEY_IS_NEW);
+					}
+				} else {
+					json_object_get(val);
+					json_object_object_add(json, key, val);
+				}
 				json_object_iter_next(&it);
 			}
 			json_object_put(*value);
@@ -1452,8 +1830,7 @@ fixJSON(struct ln_pdag *dag,
 				}
 				json_object_get(valDotDot);
 				json_object_put(*value);
-				json_object_object_add_ex(json, prs->name, valDotDot,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+				addParsedField(json, prs, valDotDot);
 			} else {
 				if(failOnDuplicate && json_object_object_get_ex(json, prs->name, NULL)) {
 					LN_DBGPRINTF(dag->ctx, "field name '%s' already exists with failOnDuplicate set",
@@ -1462,8 +1839,7 @@ fixJSON(struct ln_pdag *dag,
 					*value = NULL;
 					goto done;
 				}
-				json_object_object_add_ex(json, prs->name, *value,
-					JSON_C_OBJECT_ADD_KEY_IS_NEW|JSON_C_OBJECT_KEY_IS_CONSTANT);
+				addParsedField(json, prs, *value);
 			}
 		}
 		r = 0;
@@ -1542,8 +1918,12 @@ tryParser(npb_t *const __restrict__ npb,
 		es_addBuf(&npb->astats.exec_path, "[R:USR],", 8);
 		#endif
 	} else {
+		const struct ln_parser_s *saved = npb->prs;
+
+		npb->prs = prs;
 		r = parser_lookup_table[prs->prsid].parser(npb,
 			offs, prs->parser_data, parser_name, pParsed, (prs->name == NULL) ? NULL : value);
+		npb->prs = saved;
 	}
 done:
 	LN_DBGPRINTF(npb->ctx, "parser lookup returns %d, pParsed %zu", r, *pParsed);
@@ -1746,16 +2126,22 @@ ln_normalize_to_str(ln_ctx ctx, const char *str, const size_t strLen,
 		ln_dbgprintf(ctx, "turbo normalize_to_str failed, fallback to walker");
 	}
 #endif
-	/* Fallback: recursive walker -> json_object -> string */
+	/* Fallback: recursive walker -> json_object -> string. A line the
+	 * walker does not match still comes back with an object (it carries
+	 * unparsed-data), so the object is freed on every path. */
 	struct json_object *json = NULL;
 	r = ln_normalize(ctx, str, strLen, &json);
 	if(r == 0 && json != NULL) {
 		const char *rendered = json_object_to_json_string_ext(json,
 			JSON_C_TO_STRING_PLAIN);
-		*json_len = strlen(rendered);
-		*json_str = strdup(rendered);
-		json_object_put(json);
+		*json_str = (rendered == NULL) ? NULL : strdup(rendered);
+		if(*json_str == NULL)
+			r = LN_NOMEM;
+		else
+			*json_len = strlen(*json_str);
 	}
+	if(json != NULL)
+		json_object_put(json);
 	return r;
 }
 

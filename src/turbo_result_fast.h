@@ -62,7 +62,8 @@ typedef struct {
 	uint16_t    name_len;   /* Name length - 2 bytes */
 	uint8_t     type;       /* ln_ftype_t - 1 byte */
 	uint8_t     flags;      /* Flags - 1 byte */
-	uint32_t    _pad;       /* Padding - 4 bytes */
+	uint32_t    bind;       /* OP_BIND stamp of a binding of a name the
+	                         * rule binds twice; stale on other fields */
 	union {                 /* 48 bytes */
 		struct {
 			const char *ptr;
@@ -82,6 +83,13 @@ _Static_assert(sizeof(ln_fast_field_t) == 64, "Field must be 64 bytes");
  * (see lognorm-turbo.h, included above); only the STATIC_* bits are private. */
 #define LN_FFIELD_STATIC_NAME 0x01  /* Name is static (don't free) */
 #define LN_FFIELD_STATIC_VAL  0x02  /* Value is static (don't free) */
+/* A rewrite= value for a name an earlier parser of the rule stored. The older
+ * field stays untouched until the rule matches, so a backtrack (which only
+ * rolls n_fields back) still finds it; OP_MATCH then drops it. */
+/* Dropped by OP_KEEP_LAST: a later binding of the rule stored the same
+ * name. The last OP_KEEP_LAST of the rule removes such fields. */
+#define LN_FFIELD_DROPPED     0x40
+#define LN_FFIELD_SUPERSEDES  0x80
 
 /**
  * @brief Check if a field name contains a dot (indicating nested object).
@@ -138,6 +146,7 @@ struct ln_fast_result_s {
 #define LN_FRESULT_HAS_ORIG  0x04
 #define LN_FRESULT_TRUNCATED 0x08  /* a field or tag was dropped: the result hit
 									  LN_FAST_MAX_FIELDS / LN_FAST_MAX_TAGS */
+#define LN_FRESULT_SUPERSEDE 0x80  /* some field may carry LN_FFIELD_SUPERSEDES */
 
 /*============================================================================
  * Fast Hash Function (FNV-1a)
@@ -206,6 +215,37 @@ ln_fast_name_taken(const ln_fast_result_t *r, const char *name, uint16_t name_le
 	return 0;
 }
 
+/* gcc on x86-64 copies short inline values with memcpy(): there the larger
+ * store code of ln_copy_short() costs more across rulebases than the short
+ * "rep movsb" it replaces. */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#define LN_FAST_COPY_MEMCPY 1
+#else
+/* Copy n < LN_FAST_INLINE_SIZE bytes with fixed-size moves that may
+ * overlap, never reading outside [src, src + n). Clang and AArch64 builds
+ * parse faster with it than with a variable-length memcpy. */
+static inline void
+ln_copy_short(char *dst, const char *src, uint32_t n)
+{
+	if (n >= 16) {
+		memcpy(dst, src, 16);
+		if (n > 32)
+			memcpy(dst + 16, src + 16, 16);
+		memcpy(dst + n - 16, src + n - 16, 16);
+	} else if (n >= 8) {
+		memcpy(dst, src, 8);
+		memcpy(dst + n - 8, src + n - 8, 8);
+	} else if (n >= 4) {
+		memcpy(dst, src, 4);
+		memcpy(dst + n - 4, src + n - 4, 4);
+	} else if (n > 0) {
+		dst[0] = src[0];
+		dst[n / 2] = src[n / 2];
+		dst[n - 1] = src[n - 1];
+	}
+}
+#endif
+
 static inline void
 ln_fast_store_string(ln_fast_field_t *f,
 					 const char *name, uint16_t name_len,
@@ -217,7 +257,11 @@ ln_fast_store_string(ln_fast_field_t *f,
 			 | ln_ffield_detect_nested(name, name_len);
 	if (val_len < LN_FAST_INLINE_SIZE) {
 		f->type = LN_FTYPE_STRING_INLINE;
+#ifdef LN_FAST_COPY_MEMCPY
 		memcpy(f->v.inl, val, val_len);
+#else
+		ln_copy_short(f->v.inl, val, val_len);
+#endif
 		f->v.inl[val_len] = '\0';
 	} else {
 		f->type = LN_FTYPE_STRING;
@@ -247,19 +291,24 @@ ln_fast_add_string_static(ln_fast_result_t *r,
 }
 
 /*
- * Replace the last matching name, or append when absent. Backward scan so
- * the write lands on the same slot ln_fast_result_get_string reads, matching
- * json_object_object_add.
+ * Slot for a last-wins store of name. The latest field of that name is
+ * reused when its index is at or above floor. Below floor it was stored
+ * before a point the VM can backtrack to, and a backtrack only rolls
+ * n_fields back: an overwrite there would survive it and leak a value from
+ * an abandoned branch into the result. Such a name gets a new slot marked
+ * LN_FFIELD_SUPERSEDES instead, which replaces the earlier field once the
+ * rule matches. *keep receives the flag to set after the store, which
+ * resets the flags.
  *
- * @return 0 on success, -1 if the result is full.
+ * @return the slot, or NULL if the result is full.
  */
-static inline int
-ln_fast_set_string_static(ln_fast_result_t *r,
-						  const char *name, uint16_t name_len,
-						  const char *val, uint32_t val_len)
+static inline ln_fast_field_t *
+ln_fast_set_slot(ln_fast_result_t *r, uint32_t floor,
+		 const char *name, uint16_t name_len, uint8_t *keep)
 {
 	int i;
 
+	*keep = 0;
 	for (i = (int)r->n_fields - 1; i >= 0; i--) {
 		ln_fast_field_t *const f = &r->fields[i];
 
@@ -268,12 +317,52 @@ ln_fast_set_string_static(ln_fast_result_t *r,
 		if (f->name != name
 			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
 			continue;
-		ln_fast_store_string(f, name, name_len, val, val_len);
-		return 0;
+		if ((uint32_t)i >= floor) {
+			*keep = f->flags & LN_FFIELD_SUPERSEDES;
+			return f;
+		}
+		*keep = LN_FFIELD_SUPERSEDES;
+		r->flags |= LN_FRESULT_SUPERSEDE;
+		break;
 	}
-	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return -1; }
-	ln_fast_store_string(&r->fields[r->n_fields++], name, name_len, val, val_len);
+	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return NULL; }
+	return &r->fields[r->n_fields++];
+}
+
+/**
+ * @brief Last-wins string store, backtrack-safe.
+ *
+ * Replaces the latest field of the same name, matching
+ * json_object_object_add on the walker, unless that field lies below floor
+ * (see ln_fast_set_slot). floor is the n_fields of the latest backtrack
+ * point, or n_fields when the calling parser started, whichever is higher.
+ *
+ * @return 0 on success, -1 if the result is full.
+ */
+static inline int
+ln_fast_set_string_static(ln_fast_result_t *r, uint32_t floor,
+			  const char *name, uint16_t name_len,
+			  const char *val, uint32_t val_len)
+{
+	uint8_t keep;
+	ln_fast_field_t *const f = ln_fast_set_slot(r, floor, name, name_len, &keep);
+
+	if (f == NULL)
+		return -1;
+	ln_fast_store_string(f, name, name_len, val, val_len);
+	f->flags |= keep;
 	return 0;
+}
+
+/* A rewrite= destination: last write wins inside the parser doing the
+ * rewrite (first_field is n_fields when it started), and a name an earlier
+ * parser stored is superseded, not overwritten. */
+static inline int
+ln_fast_set_rewritten_string(ln_fast_result_t *r, uint32_t first_field,
+			     const char *name, uint16_t name_len,
+			     const char *val, uint32_t val_len)
+{
+	return ln_fast_set_string_static(r, first_field, name, name_len, val, val_len);
 }
 
 /**
@@ -347,38 +436,22 @@ ln_fast_add_null_static(ln_fast_result_t *r,
 	return 0;
 }
 
+/* Last-wins JSON null store, backtrack-safe; see ln_fast_set_string_static. */
 static inline int
-ln_fast_set_null_static(ln_fast_result_t *r,
-						const char *name, uint16_t name_len)
+ln_fast_set_null_static(ln_fast_result_t *r, uint32_t floor,
+			const char *name, uint16_t name_len)
 {
-	int i;
+	uint8_t keep;
+	ln_fast_field_t *const f = ln_fast_set_slot(r, floor, name, name_len, &keep);
 
-	for (i = (int)r->n_fields - 1; i >= 0; i--) {
-		ln_fast_field_t *const f = &r->fields[i];
-
-		if (f->name_len != name_len)
-			continue;
-		if (f->name != name
-			&& (f->name == NULL || memcmp(f->name, name, name_len) != 0))
-			continue;
-		f->name = name;
-		f->name_len = name_len;
-		f->type = LN_FTYPE_NULL;
-		f->flags = LN_FFIELD_STATIC_NAME
-				 | ln_ffield_detect_nested(name, name_len);
-		f->v.i = 0;
-		return 0;
-	}
-	if (r->n_fields >= LN_FAST_MAX_FIELDS) { r->flags |= LN_FRESULT_TRUNCATED; return -1; }
-	{
-		ln_fast_field_t *f = &r->fields[r->n_fields++];
-		f->name = name;
-		f->name_len = name_len;
-		f->type = LN_FTYPE_NULL;
-		f->flags = LN_FFIELD_STATIC_NAME
-				 | ln_ffield_detect_nested(name, name_len);
-		f->v.i = 0;
-	}
+	if (f == NULL)
+		return -1;
+	f->name = name;
+	f->name_len = name_len;
+	f->type = LN_FTYPE_NULL;
+	f->flags = LN_FFIELD_STATIC_NAME
+		 | ln_ffield_detect_nested(name, name_len) | keep;
+	f->v.i = 0;
 	return 0;
 }
 

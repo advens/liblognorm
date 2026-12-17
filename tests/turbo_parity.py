@@ -52,6 +52,10 @@ CASES = [
     # NBSP is not a letter. A whitespace word swallowed it and the rest of
     # the rule never saw the next token.
     ("alpha-nbsp",            "%f:alpha%%r:rest%",          "alice\\xa0Host"),
+    # Bytes >= 0x80 in a value long enough for the SSE2 scan were escaped as
+    # control characters, one byte at a time, which broke the UTF-8.
+    ("rest-utf8",             "%f:rest%",
+     "caf\\u00e9 na\\u00efve \\u65e5\\u672c\\u8a9e and some more"),
     ("number",                "%f:number% z",               "12345 z"),
     # Two parsers, one name: libfastjson keeps both keys, newest first, so a
     # RFC parser that last-wins on duplicates sees the first-added value.
@@ -78,12 +82,63 @@ CASES = [
     ("float-fmt",             '%{"name":"f","type":"float","format":"number"}% z', "3.14159 z"),
     ("float",                 "%f:float% z",                "3.14 z"),
     ("hexnumber",             "%f:hexnumber% z",            "0xff z"),
+    # Only a lower-case 0x prefix is a hexnumber, and the value must be
+    # followed by whitespace.
+    ("hexnumber-upper-x",     "%f:hexnumber%%r:rest%",      "0X1F z"),
+    ("hexnumber-no-digit",    "%f:hexnumber%%r:rest%",      "0x z"),
+    ("hexnumber-eos",         "%f:hexnumber%",              "0x1f"),
+    ("hexnumber-glued",       "%f:hexnumber%%r:rest%",      "0x1fz"),
     ("char-to",               "%f:char-to:,%,z",            "abc,z"),
     ("char-sep",              "%f:char-sep:,%,z",           "abc,z"),
     # Empty extra: walker has no terminator, so the field is the rest,
     # including spaces. Defaulting the delimiter to space stopped early.
     ("char-sep-empty-extra",  "%f:char-sep:%",              "aa bb cc"),
     ("rest",                  "%f:rest%",                   "everything after"),
+    # string: quoting, escapes, permitted characters and dashIsEmpty are
+    # decided by the standard parser on both engines.
+    ("string-plain",          "%f:string% z",               "abc z"),
+    ("string-quoted",         "%f:string% z",               '"a b" z'),
+    ("string-quoted-escape",  "%f:string% z",               '"a\\\\"b" z'),
+    ("string-quoting-none",   '%{"name":"f","type":"string","quoting.mode":"none"}% z',
+     '"ab" z'),
+    ("string-quoting-required", '%{"name":"f","type":"string","quoting.mode":"required"}%%r:rest%',
+     "ab z"),
+    ("string-quote-chars",    '%{"name":"f","type":"string","quoting.char.begin":"[","quoting.char.end":"]"}% z',
+     "[a b] z"),
+    ("string-dash-empty",     '%{"name":"f","type":"string","option.dashIsEmpty":true}% z',
+     "- z"),
+    ("string-permitted",      '%{"name":"f","type":"string","matching.permitted":"abc"}%%r:rest%',
+     "abcd z"),
+    # longer than 16 bytes, so the SIMD scan runs
+    ("string-long",           "%f:string% z",               "abcdefghijklmnopqrstuvwxyz0123456789 z"),
+    ("string-long-quoted",    "%f:string% z",               '"abcdefghijklm nopqrstuvwxyz 0123456789" z'),
+    ("string-long-escape",    "%f:string% z",               '"abcdefghijklmnopqrstuv\\\\"wxyz\\\\\\\\0123456789" z'),
+    ("string-long-permitted", '%{"name":"f","type":"string","matching.permitted":[{"class":"alnum"}]}%%r:rest%',
+     "abcdefghijklmnopqrstuvwxyz0123456789-rest"),
+    ("string-long-unterminated", "%f:string%%r:rest%",      '"abcdefghijklmnopqrstuvwxyz 0123456789'),
+    ("string-unquoted-escape", "%f:string% z",              "ab\\\\cd z"),
+    ("string-escaped-space",  "%f:string%%r:rest%",         "ab\\\\ cd"),
+    ("string-trailing-backslash", "%f:string%",             "abc\\\\"),
+    ("string-doubled-quote",  "%f:string% z",               '"a""b" z'),
+    ("string-esc-none",       '%{"name":"f","type":"string","quoting.escape.mode":"none"}%%r:rest%',
+     '"a\\\\"b" z'),
+    ("string-esc-double",     '%{"name":"f","type":"string","quoting.escape.mode":"double"}% z',
+     '"a\\\\b""c" z'),
+    ("string-esc-backslash",  '%{"name":"f","type":"string","quoting.escape.mode":"backslash"}% z',
+     '"a\\\\"b""c" z'),
+    ("string-lazy",           '%{"name":"f","type":"string","matching.mode":"lazy","matching.permitted":"abc"}%%r:rest%',
+     "abcxyz"),
+    ("string-exact-glued",    '%{"name":"f","type":"string","matching.permitted":"abc"}%%r:rest%',
+     "abcxyz"),
+    ("string-quoted-glued",   "%f:string%%r:rest%",         '"ab"cd'),
+    ("string-empty-quoted",   "%f:string% z",               '"" z'),
+    ("string-dash-quoted",    '%{"name":"f","type":"string","option.dashIsEmpty":true}% z',
+     '"-" z'),
+    ("string-quote-chars-long", '%{"name":"f","type":"string","quoting.char.begin":"[","quoting.char.end":"]"}% z',
+     "[0/Dec/2026:10:00:00 +0100 with some more text] z"),
+    ("string-required-long",  '%{"name":"f","type":"string","quoting.mode":"required"}% z',
+     '"abcdefghijklmnopqrstuvwxyz" z'),
+    ("string-leading-space",  "%f:string%%r:rest%",         " abc"),
     ("quoted-string",         "%f:quoted-string%",          '"hello world"'),
     ("op-quoted-string",      "%f:op-quoted-string%",       "plainword"),
     ("op-quoted-quoted",      "%f:op-quoted-string% z",     '"hello world" z'),
@@ -91,6 +146,19 @@ CASES = [
     # closing quote after \\ made Windows paths refuse the field.
     ("op-quoted-winpath",     "%f:op-quoted-string% z",     '"C:\\\\dir\\\\file" z'),
     ("op-quoted-trail-bs",    "%f:op-quoted-string% z",     '"C:\\\\foo\\\\" z'),
+    # With escape the backslash of \" and \\ is dropped from the value.
+    ("op-quoted-escape",      '%{"name":"f","type":"op-quoted-string","escape":true}% z',
+     '"a\\\\"b\\\\\\\\c" z'),
+    ("op-quoted-escape-long", '%{"name":"f","type":"op-quoted-string","escape":true}% z',
+     '"' + "a" * 40 + '\\\\"' + "b" * 40 + '\\\\\\\\' + "c" * 40 + '" z'),
+    ("op-quoted-escape-tail-bs", '%{"name":"f","type":"op-quoted-string","escape":true}% z',
+     '"' + "a" * 40 + '\\\\\\\\" z'),
+    ("op-quoted-escape-open", '%{"name":"f","type":"op-quoted-string","escape":true}%%r:rest%',
+     '"' + "a" * 40 + '\\\\" z'),
+    ("op-quoted-escape-word", '%{"name":"f","type":"op-quoted-string","escape":true}% z',
+     "plainword z"),
+    ("op-quoted-escape-other", '%{"name":"f","type":"op-quoted-string","escape":true}% z',
+     '"a\\\\nb" z'),
     ("whitespace",            "start%f:whitespace%ok",      "start \\t ok"),
     ("ipv4",                  "%f:ipv4% z",                 "192.0.2.1 z"),
     ("ipv6",                  "%f:ipv6% z",                 "2001:db8::1 z"),
@@ -99,15 +167,49 @@ CASES = [
     ("ipv6-lead-compress",    "%f:ipv6% z",                 "::1 z"),
     ("ipv6-lead-compress-all","%f:ipv6% z",                 ":: z"),
     ("ipv6-mapped-v4",        "%f:ipv6% z",                 "::ffff:192.0.2.1 z"),
-    # Walker accepts a single hex nibble when two bytes remain ("c" in
-    # "client..."). Requiring two consumed bytes made @ip fail and a later
-    # hostname alternative match.
+    # A bare hex word is not an address: fewer than eight blocks need a
+    # "::". Neither engine takes the "c" of "client..." or "dead", so a
+    # later hostname alternative can match.
     ("ipv6-one-nibble",       "%f:ipv6%%r:rest%",           "client.example.test"),
     ("ipv6-one-nibble-eos",   "%f:ipv6%",                   "c"),
+    ("ipv6-hex-word",         "%f:ipv6%%r:rest%",           "dead z"),
+    ("ipv6-two-blocks",       "%f:ipv6%%r:rest%",           "cafe:1 z"),
+    ("ipv6-seven-blocks",     "%f:ipv6%%r:rest%",           "1:2:3:4:5:6:7 z"),
+    ("ipv6-six-v4",           "%f:ipv6% z",                 "0:0:0:0:0:ffff:192.0.2.1 z"),
+    ("ipv6-five-v4",          "%f:ipv6%%r:rest%",           "0:0:0:0:ffff:192.0.2.1 z"),
+    ("ipv6-abbrev-v4-full",   "%f:ipv6%%r:rest%",           "1:2:3:4:5::192.0.2.1 z"),
+    ("ipv6-abbrev-v4",        "%f:ipv6% z",                 "1:2:3:4::192.0.2.1 z"),
+    ("ipv6-hex-word-long",    "%f:ipv6%%r:rest%",           "deadbeefcafe0123456789abcdef z"),
+    ("ipv6-seven-long",       "%f:ipv6%%r:rest%",           "2001:0db8:85a3:0000:0000:8a2e:0370 z"),
+    # The standard parser refuses a dotted tail that is not a full IPv4
+    # address. TurboVM runs the same scan.
+    ("ipv6-short-dotted",     "%f:ipv6%%r:rest%",           "12.3.4 z"),
+    ("ipv6-mapped-short",     "%f:ipv6% z",                 "::ffff:1.2.3 z"),
+    ("ipv6-eight-blocks",     "%f:ipv6% z",                 "1:2:3:4:5:6:7:8 z"),
+    ("ipv6-nine-blocks",      "%f:ipv6%%r:rest%",           "1:2:3:4:5:6:7:8:9 z"),
+    ("ipv6-two-abbrev",       "%f:ipv6%%r:rest%",           "1::2::3 z"),
+    ("ipv6-trailing-colon",   "%f:ipv6%%r:rest%",           "1:2: z"),
+    ("ipv6-abbrev-full",      "%f:ipv6%%r:rest%",           "1::2:3:4:5:6:7:8 z"),
+    ("ipv6-trailing-abbrev",  "%f:ipv6% z",                 "fe80:: z"),
+    ("ipv6-zone",             "%f:ipv6%%r:rest%",           "fe80::1%eth0 z"),
+    ("ipv6-long-block",       "%f:ipv6%%r:rest%",           "12345::1 z"),
+    ("ipv6-v4-tail",          "%f:ipv6% z",                 "64:ff9b::192.0.2.33 z"),
     # Same address through the @ip custom type (ipv4 then ipv6), the shape
     # a later literal "]" needs.
     ("ip-custom-mapped-v4",   "[%source_ip:@ip%]",          "[::ffff:192.0.2.1]",
      ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%"]),
+    ("ip-or-host-hexname", "to[%.:@x%] end", "to[dsthost.example] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-hexword", "to[%.:@x%] end", "to[ddd] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-hexword2", "to[%.:@x%] end", "to[dead] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-twoblocks", "to[%.:@x%] end", "to[cafe:1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-v6", "to[%.:@x%] end", "to[2001:db8::1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
+    ("ip-or-host-v4", "to[%.:@x%] end", "to[192.0.2.1] end",
+     ["type=@ip:%..:ipv4%", "type=@ip:%..:ipv6%", "type=@x:%dst:@ip%", "type=@x:%host:char-to:]%"]),
     ("mac48",                 "%f:mac48% z",                "00:11:22:33:44:55 z"),
     ("date-rfc3164",          "%f:date-rfc3164% z",         "Aug 10 12:00:00 z"),
     ("date-rfc5424",          "%f:date-rfc5424% z",         "2026-08-10T12:00:00Z z"),
@@ -131,6 +233,20 @@ CASES = [
     # libfastjson, which the walker uses, accepts single-quoted keys and
     # strings. Strict RFC JSON left those values unmatched.
     ("json-single-quote",     "%f:json%end",                "{'a':1}end"),
+    # skipempty drops empty strings, arrays and objects, at any depth.
+    ("json-skipempty",        "%f:json:skipempty%",
+     '{"a":"","b":1,"c":{},"d":[],"e":{"f":""},"g":[1,""]}'),
+    ("json-skipempty-all-empty", "%f:json:skipempty%%r:rest%", '{"a":""} z'),
+    ("json-skipempty-dot",    "%.:json:skipempty%",
+     '{"a":"","b":1,"c":{"d":""},"e":[[],{}],"f":"x"}'),
+    ("json-skipempty-dot-empty", "%.:json:skipempty%%r:rest%", '{"a":"","b":{}} z'),
+    # Only an object merges into the parent; an array is stored as ".".
+    ("json-dot-array",        "%.:json%%r:rest%",           '[1,"a"] z'),
+    ("json-skipempty-single", "%f:json:skipempty%",         "{'a':'','b':'x','c':[null]}"),
+    ("json-skipempty-ws",     "%f:json:skipempty% z",       '{ "a" : "" , "b" : [ ] , "c" : 1 } z'),
+    ("json-skipempty-array",  "%f:json:skipempty%",         '[1,"",[],{"a":[]}]'),
+    ("json-skipempty-nested", "%f:json:skipempty%",
+     '{"a":{"b":{"c":{"d":""}}},"e":" ","f":null,"g":0,"h":false}'),
     ("json-single-quote-space","%f:json%end",               "{'a':1} end"),
     ("json-single-quote-str", "%f:json%",                   "{'a':'b'}"),
     ("json-true-cap",         "%f:json%",                   "{'a':True}"),
@@ -188,6 +304,13 @@ CASES = [
     ("cef",                   "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|src=1.2.3.4"),
     ("cef-dup-src",           "%f:cef%",
      "CEF:0|V|P|1.0|100|n|5|src=192.0.2.1 msg=hello src=192.0.2.9"),
+    # Severity ends with '|' like the other header fields, and a record
+    # without extensions still carries an empty Extensions object.
+    ("cef-no-severity-pipe",  "%f:cef%",                    "CEF:0|V|P|1|2|n|"),
+    ("cef-no-last-pipe",      "%f:cef%",                    "CEF:0|V|P|1|2|n|5"),
+    ("cef-no-extensions",     "%f:cef%",                    "CEF:0|V|P|1|2|n|5|"),
+    ("cef-no-extensions-root", "%.:cef%",                   "CEF:0|V|P|1|2|n|5|"),
+    ("cef-empty-severity",    "%f:cef%",                    "CEF:0|V|P|1|2|n||"),
     # A trailing unescaped '=' after an escaped backslash is a pair delimiter.
     ("cef-trail-eq",          "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|data=abc\\\\="),
     ("cef-trail-eq-next",     "%f:cef%",                    "CEF:0|V|P|1.0|100|n|5|data=abc\\\\= next=1"),
@@ -241,6 +364,18 @@ CASES = [
     ("checkpoint-lea-semi-in-quotes",
      '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
      '[ desc:"a;b"; k:"c" ]'),
+    # Extra colons belong to the separator: "a:: b" is a = b.
+    ("checkpoint-lea-double-colon",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a:: b; c::: d ]'),
+    # Trailing spaces of an unquoted value are dropped; an even run of
+    # backslashes before a quote does not escape it.
+    ("checkpoint-lea-trailing-space",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a: b   ; c: d   ]'),
+    ("checkpoint-lea-even-backslashes",
+     '[ %{"name":"f","type":"checkpoint-lea","terminator":"]"}%]',
+     '[ a:"x\\\\"; c: d ]'),
 
     # string-to: the delimiter is a STRING, not a character. The anchored
     # shape below passes even when the delimiter is ignored, because the
@@ -296,6 +431,19 @@ CASES = [
 
     # repeat: parser-sub loops while while-sub matches. The result is a JSON
     # array, or the "." inner name unwraps to an array of scalars.
+    # A repeat inside a custom type: iteration names are relative to the
+    # iteration, and a custom type in the body nests its fields.
+    ("repeat-in-type-dot",    "%x:@t%",                     "a 1, 2",
+     ['type=@t:a %{"name":"n","type":"repeat","parser":{"type":"number","name":"."},'
+      '"while":{"type":"literal","text":", "}}%']),
+    ("repeat-in-type-named",  "%x:@t% z",                   "a 1, 2 z",
+     ['type=@t:a %{"name":"n","type":"repeat","parser":[{"type":"number","name":"v"}],'
+      '"while":{"type":"literal","text":", "}}%']),
+    ("repeat-body-type",      "%x:@t% z",                   "a 1:2, 3:4 z",
+     ["type=@u:%k:number%",
+      'type=@t:a %{"name":"n","type":"repeat","parser":[{"type":"number","name":"v"},'
+      '{"type":"literal","text":":"},{"type":"@u","name":"w"}],'
+      '"while":{"type":"literal","text":", "}}%']),
     ("repeat-numbers",
      'a %{"name":"numbers","type":"repeat","parser":{"name":"n","type":"number"},'
      '"while":{"type":"literal","text":", "}}% b %w:word%',
@@ -361,6 +509,34 @@ CASES = [
      '%{"name":"items","type":"repeat","parser":{"name":"j","type":"json"},'
      '"while":{"type":"literal","text":","}}%',
      '{,},{"a":1}'),
+    # "decode" transforms the stored string on both engines
+    ("decode-mime-rest",
+     '%{"name":"f","type":"rest","decode":"mime"}%',
+     'Re: =?UTF-8?Q?r=C3=A9union_"x"?= =?utf-8?B?w4p0cmU=?= end'),
+    ("decode-mime-latin1",
+     '%{"name":"f","type":"word","decode":"mime"}% z',
+     '=?iso-8859-1?Q?caf=E9?= z'),
+    ("decode-mime-bad-charset",
+     '%{"name":"f","type":"rest","decode":"mime"}%',
+     '=?x-unknown?Q?a?= =?UTF-8?Q?=FF?='),
+    ("decode-mime-lower",
+     '%{"name":"f","type":"rest","decode":"mime|lower"}%',
+     '=?UTF-8?Q?ABC_D=C3=89?='),
+    ("decode-base64-word",
+     '%{"name":"f","type":"word","decode":"base64"}% %n:number%',
+     'SEVMTE8= 12'),
+    ("decode-base64-not",
+     '%{"name":"f","type":"word","decode":"base64"}% %n:number%',
+     'test 12'),
+    ("decode-qp-quoted",
+     '%{"name":"f","type":"quoted-string","decode":"qp"}% z',
+     '"caf=C3=A9 a=b" z'),
+    ("decode-long",
+     '%{"name":"f","type":"rest","decode":"mime"}%',
+     '=?UTF-8?B?' + 'w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOp' + '?='),
+    ("decode-number-untouched",
+     '%{"name":"f","type":"number","format":"number","decode":"base64"}%',
+     '1234'),
 ]
 
 # Every v2 parser in parser_lookup_table must appear in CASES. tokenized is
@@ -394,6 +570,8 @@ def run(turbo, rule, line, preamble=(), tags=""):
         p = subprocess.run(args, input=(line + "\n").encode(),
                            capture_output=True, timeout=15)
         out = p.stdout.decode(errors="replace").strip()
+        if turbo and b"turbo: rulebase not compiled" in p.stderr:
+            return {"__turbo_not_compiled__": True}
         try:
             return json.loads(out)
         except ValueError:

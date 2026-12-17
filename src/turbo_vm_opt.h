@@ -45,100 +45,99 @@
 /*
  * OP_COUNT must cover the full opcode byte range (0x00-0xFF).
  * Sparse opcodes are fine: unused slots point to op_invalid.
- * 256 × 8 bytes = 2KB table, fits in L1d cache.
+ * 256 × 8 bytes = 2KB of read-only addresses.
  */
 #define OP_COUNT 256
 
 #if LN_VM_COMPUTED_GOTO
 
 /*
- * DISPATCH_INIT: build the dispatch table as a local variable.
+ * DISPATCH_INIT: the dispatch table, built once at compile time.
  *
- * We use procedural initialization instead of designated initializers
- * because Apple Clang requires labels to be visible before taking their
- * address in static initializers. A local array with procedural init
- * works correctly on both GCC and Clang.
- *
- * The compiler optimizes this into a single memcpy from rodata in
- * practice (verified with -O2 on both GCC 13 and Clang 17).
- *
- * Cost: ~2KB stack + memset + ~44 stores = negligible vs. per-message
- * VM execution time (50-500 instructions per message).
+ * A static table of handler addresses: every slot starts on op_invalid,
+ * so every opcode byte has a target, and the handlers override their own
+ * slot. No per-call setup; a dispatch is one load and one indirect jump.
  */
+#define LN_DISPATCH_SLOT(op, label) [op] = &&label
 #define DISPATCH_INIT() \
-	void *dispatch_table[OP_COUNT]; \
-	do { \
-		/* Fill all slots with op_invalid first */ \
-		for (int _i = 0; _i < OP_COUNT; _i++) \
-			dispatch_table[_i] = &&op_invalid; \
+	_Pragma("GCC diagnostic push") \
+	_Pragma("GCC diagnostic ignored \"-Woverride-init\"") \
+	static void *const dispatch_table[OP_COUNT] = { \
+		[0 ... OP_COUNT - 1] = &&op_invalid, \
 		/* Control (0x00-0x06) */ \
-		dispatch_table[OP_HALT]            = &&op_halt; \
-		dispatch_table[OP_MATCH]           = &&op_match; \
-		dispatch_table[OP_JUMP]            = &&op_jump; \
-		dispatch_table[OP_FORK]            = &&op_fork; \
-		dispatch_table[OP_FAIL]            = &&op_fail; \
-		dispatch_table[OP_CALL]            = &&op_call; \
-		dispatch_table[OP_RET]             = &&op_ret; \
+		LN_DISPATCH_SLOT(OP_HALT, op_halt), \
+		LN_DISPATCH_SLOT(OP_MATCH, op_match), \
+		LN_DISPATCH_SLOT(OP_JUMP, op_jump), \
+		LN_DISPATCH_SLOT(OP_FORK, op_fork), \
+		LN_DISPATCH_SLOT(OP_FAIL, op_fail), \
+		LN_DISPATCH_SLOT(OP_CALL, op_call), \
+		LN_DISPATCH_SLOT(OP_RET, op_ret), \
 		/* Literals (0x10-0x15) */ \
-		dispatch_table[OP_LITERAL]         = &&op_literal; \
-		dispatch_table[OP_LITERAL_EXT]     = &&op_literal_ext; \
-		dispatch_table[OP_LITERAL_CI]      = &&op_literal_ci; \
-		dispatch_table[OP_CHAR]            = &&op_char; \
-		dispatch_table[OP_ANY]             = &&op_any; \
-		dispatch_table[OP_CHARSET]         = &&op_charset; \
+		LN_DISPATCH_SLOT(OP_LITERAL, op_literal), \
+		LN_DISPATCH_SLOT(OP_LITERAL_EXT, op_literal_ext), \
+		LN_DISPATCH_SLOT(OP_LITERAL_CI, op_literal_ci), \
+		LN_DISPATCH_SLOT(OP_CHAR, op_char), \
+		LN_DISPATCH_SLOT(OP_ANY, op_any), \
+		LN_DISPATCH_SLOT(OP_CHARSET, op_charset), \
 		/* Fields (0x20-0x2F) */ \
-		dispatch_table[OP_FIELD_WORD]      = &&op_field_word; \
-		dispatch_table[OP_FIELD_INT]       = &&op_field_int; \
-		dispatch_table[OP_FIELD_UINT]      = &&op_field_uint; \
-		dispatch_table[OP_FIELD_FLOAT]     = &&op_field_float; \
-		dispatch_table[OP_FIELD_IPV4]      = &&op_field_ipv4; \
-		dispatch_table[OP_FIELD_IPV6]      = &&op_field_ipv6; \
-		dispatch_table[OP_FIELD_HEX]       = &&op_field_hex; \
-		dispatch_table[OP_FIELD_QUOTED]    = &&op_field_quoted; \
-		dispatch_table[OP_FIELD_CHAR_TO]   = &&op_field_char_to; \
-		dispatch_table[OP_FIELD_STR_TO]    = &&op_field_str_to; \
-		dispatch_table[OP_FIELD_REST]      = &&op_field_rest; \
-		dispatch_table[OP_FIELD_JSON]      = &&op_field_json; \
-		dispatch_table[OP_FIELD_MAC]       = &&op_field_mac; \
-		dispatch_table[OP_FIELD_DATE]      = &&op_field_date; \
-		dispatch_table[OP_FIELD_REGEX]     = &&op_field_regex; \
-		dispatch_table[OP_FIELD_NAME_VALUE]= &&op_field_name_value; \
+		LN_DISPATCH_SLOT(OP_FIELD_WORD, op_field_word), \
+		LN_DISPATCH_SLOT(OP_FIELD_INT, op_field_int), \
+		LN_DISPATCH_SLOT(OP_FIELD_UINT, op_field_uint), \
+		LN_DISPATCH_SLOT(OP_FIELD_FLOAT, op_field_float), \
+		LN_DISPATCH_SLOT(OP_FIELD_IPV4, op_field_ipv4), \
+		LN_DISPATCH_SLOT(OP_FIELD_IPV6, op_field_ipv6), \
+		LN_DISPATCH_SLOT(OP_FIELD_HEX, op_field_hex), \
+		LN_DISPATCH_SLOT(OP_FIELD_QUOTED, op_field_quoted), \
+		LN_DISPATCH_SLOT(OP_FIELD_CHAR_TO, op_field_char_to), \
+		LN_DISPATCH_SLOT(OP_FIELD_STR_TO, op_field_str_to), \
+		LN_DISPATCH_SLOT(OP_FIELD_REST, op_field_rest), \
+		LN_DISPATCH_SLOT(OP_FIELD_JSON, op_field_json), \
+		LN_DISPATCH_SLOT(OP_FIELD_XML, op_field_xml), \
+		LN_DISPATCH_SLOT(OP_FIELD_MAC, op_field_mac), \
+		LN_DISPATCH_SLOT(OP_FIELD_DATE, op_field_date), \
+		LN_DISPATCH_SLOT(OP_FIELD_REGEX, op_field_regex), \
+		LN_DISPATCH_SLOT(OP_FIELD_NAME_VALUE, op_field_name_value), \
+		LN_DISPATCH_SLOT(OP_FIELD_STRING, op_field_string), \
 		/* Skipping (0x40-0x45) */ \
-		dispatch_table[OP_SKIP_SPACE]      = &&op_skip_space; \
-		dispatch_table[OP_SKIP_SPACE1]     = &&op_skip_space1; \
-		dispatch_table[OP_SKIP_N]          = &&op_skip_n; \
-		dispatch_table[OP_SKIP_TO]         = &&op_skip_to; \
-		dispatch_table[OP_SKIP_PAST]       = &&op_skip_past; \
-		dispatch_table[OP_SKIP_LINE]       = &&op_skip_line; \
+		LN_DISPATCH_SLOT(OP_SKIP_SPACE, op_skip_space), \
+		LN_DISPATCH_SLOT(OP_SKIP_SPACE0, op_skip_space0), \
+		LN_DISPATCH_SLOT(OP_SKIP_N, op_skip_n), \
+		LN_DISPATCH_SLOT(OP_SKIP_TO, op_skip_to), \
+		LN_DISPATCH_SLOT(OP_SKIP_PAST, op_skip_past), \
+		LN_DISPATCH_SLOT(OP_SKIP_LINE, op_skip_line), \
 		/* Tags (0x50-0x52) */ \
-		dispatch_table[OP_TAG]             = &&op_tag; \
-		dispatch_table[OP_RULE_ID]         = &&op_rule_id; \
-		dispatch_table[OP_STATIC_FIELD]    = &&op_static_field; \
+		LN_DISPATCH_SLOT(OP_TAG, op_tag), \
+		LN_DISPATCH_SLOT(OP_RULE_ID, op_rule_id), \
+		LN_DISPATCH_SLOT(OP_FIELD_XF, op_field_xf), \
+		LN_DISPATCH_SLOT(OP_STATIC_FIELD, op_static_field), \
 		/* Field Context (0x58-0x5B) */ \
-		dispatch_table[OP_CTX_PUSH]        = &&op_ctx_push; \
-		dispatch_table[OP_CTX_POP]         = &&op_ctx_pop; \
-		dispatch_table[OP_CTX_NEST]        = &&op_ctx_nest; \
-		dispatch_table[OP_CTX_UNNEST]      = &&op_ctx_unnest; \
+		LN_DISPATCH_SLOT(OP_CTX_PUSH, op_ctx_push), \
+		LN_DISPATCH_SLOT(OP_CTX_POP, op_ctx_pop), \
+		LN_DISPATCH_SLOT(OP_CTX_NEST, op_ctx_nest), \
+		LN_DISPATCH_SLOT(OP_CTX_UNNEST, op_ctx_unnest), \
 		/* Assertions (0x60-0x62) */ \
-		dispatch_table[OP_ASSERT_CHAR]     = &&op_assert_char; \
-		dispatch_table[OP_ASSERT_END]      = &&op_assert_end; \
-		dispatch_table[OP_ASSERT_START]    = &&op_assert_start; \
+		LN_DISPATCH_SLOT(OP_ASSERT_CHAR, op_assert_char), \
+		LN_DISPATCH_SLOT(OP_ASSERT_END, op_assert_end), \
+		LN_DISPATCH_SLOT(OP_ASSERT_START, op_assert_start), \
 		/* Special (0x70-0x72) */ \
-		dispatch_table[OP_SYSLOG_PRI]      = &&op_syslog_pri; \
-		dispatch_table[OP_SYSLOG_TS]       = &&op_syslog_ts; \
-		dispatch_table[OP_CEF_HDR]         = &&op_cef_hdr; \
-		dispatch_table[OP_V2_IPTABLES]     = &&op_v2_iptables; \
-		dispatch_table[OP_CEE_SYSLOG]      = &&op_cee_syslog; \
-		dispatch_table[OP_CHECKPOINT_LEA]   = &&op_checkpoint_lea; \
-		dispatch_table[OP_FIELD_TIME]      = &&op_field_time; \
-		dispatch_table[OP_FIELD_KERNEL_TS] = &&op_field_kernel_ts; \
-		dispatch_table[OP_CISCO_IFACE]     = &&op_cisco_iface; \
-		dispatch_table[OP_REPEAT]          = &&op_repeat; \
+		LN_DISPATCH_SLOT(OP_SYSLOG_PRI, op_syslog_pri), \
+		LN_DISPATCH_SLOT(OP_SYSLOG_TS, op_syslog_ts), \
+		LN_DISPATCH_SLOT(OP_CEF_HDR, op_cef_hdr), \
+		LN_DISPATCH_SLOT(OP_V2_IPTABLES, op_v2_iptables), \
+		LN_DISPATCH_SLOT(OP_CEE_SYSLOG, op_cee_syslog), \
+		LN_DISPATCH_SLOT(OP_CHECKPOINT_LEA, op_checkpoint_lea), \
+		LN_DISPATCH_SLOT(OP_FIELD_TIME, op_field_time), \
+		LN_DISPATCH_SLOT(OP_FIELD_KERNEL_TS, op_field_kernel_ts), \
+		LN_DISPATCH_SLOT(OP_CISCO_IFACE, op_cisco_iface), \
+		LN_DISPATCH_SLOT(OP_REPEAT, op_repeat), \
+		LN_DISPATCH_SLOT(OP_BIND, op_bind), \
+		LN_DISPATCH_SLOT(OP_KEEP_LAST, op_keep_last), \
 		/* Debug (0xF0-0xFF) */ \
-		dispatch_table[OP_NOP]             = &&op_nop; \
-		dispatch_table[OP_DEBUG]           = &&op_debug; \
-		dispatch_table[OP_INVALID]         = &&op_invalid; \
-	} while (0)
+		LN_DISPATCH_SLOT(OP_NOP, op_nop), \
+		LN_DISPATCH_SLOT(OP_DEBUG, op_debug), \
+	}; \
+	_Pragma("GCC diagnostic pop")
+#define DISPATCH_TARGET(op) (dispatch_table[(op)])
 
 /*
  * DISPATCH: jump to the handler for the current instruction at pc.
@@ -169,7 +168,7 @@
 			return LN_VM_LIMIT; \
 		} \
 		PREFETCH(&prog->code[pc + 1]); \
-		goto *dispatch_table[prog->code[pc].op]; \
+		goto *DISPATCH_TARGET(prog->code[pc].op); \
 	} while (0)
 
 #define DISPATCH_NEXT()    do { pc++; DISPATCH(); } while(0)

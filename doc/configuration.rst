@@ -409,6 +409,20 @@ executed based on the parser-specific priority.
 
 The default priority value is 30,000.
 
+decode
+~~~~~~
+Transforms the string value of the field before it is stored. The value is
+one transform or several separated by ``|``: at most one decoder
+(``mime``, ``qp``, ``base64``) and ``lower``, which runs last. They are
+described under `Value transforms`_. A field that stores a number or an
+object is not changed, and neither is a value that does not decode.
+``decode`` needs a named field of a built-in type: it is refused on
+``-``, on ``.`` and on a user-defined type.
+
+::
+
+    rule=:Subject: %{"name":"email.subject", "type":"rest", "decode":"mime"}%
+
 Field types
 -----------
 We have legacy and regular field types. Pre-v2, we did not have user-defined types.
@@ -754,6 +768,22 @@ the lowest priority among his parser definitions. Note that the
 parser-specific priority is also lowest, so by default it will only
 match if nothing else matches.
 
+Parameters
+..........
+
+trim
+~~~~
+
+``leading`` drops the whitespace at the start of the value. The field
+still consumes the rest of the line. ``none``, the default, keeps the
+value as it is.
+
+::
+
+    rule=:cmd=%command:rest{"trim":"leading"}%
+
+applied to "cmd=  zfs list" gives "zfs list".
+
 quoted-string
 #############   
 
@@ -862,9 +892,12 @@ embedded IPv4 address (e.g. "::13.1.68.3"). Note that a
 **pure** IPv4 address ("13.1.68.3") is **not** valid and as
 such not recognized.
 
-To avoid false positives, there must be either a whitespace
-character after the IPv6 address or the end of string must be
-reached.
+The address must be complete: eight groups of one to four hex
+digits, or fewer groups with exactly one "::". A hex word or a
+partial address such as "dead", "cafe:1" or the "d" of "dsthost"
+is not recognized, so a later alternative (for example a host
+name) can match it. The address ends at the first character that
+cannot continue it.
 
 mac48
 #####
@@ -885,6 +918,10 @@ the "Implementing ArcSight CEF" manual revision 20 (2013-06-15).
 It matches a format that closely follows the spec. The header fields
 are extracted into the field name container, all extension are
 extracted into a container called "Extensions" beneath it.
+
+A rule that carries ``rewrite=`` lines stores a flat value instead:
+only the header fields and extensions it maps, under their destination
+names. See `JSON key rewrite`_.
 
 Example
 .......
@@ -1021,6 +1058,87 @@ Name of the selector is not used; names from the line are
 used instead. This selector always matches everything till 
 end of the line. Cannot match zero characters.
 
+name-value-list
+###############
+
+Key/value pairs, as in ``name1=value1 name2="value 2"``. The output is a
+JSON object. Values may be enclosed in single or double quotes, which
+are removed; quotes may be escaped in values. Parsing stops at the first
+text that is not a valid pair, the rest of the message is left to the
+following fields.
+
+Parameters
+..........
+
+separator
+~~~~~~~~~
+A single character between pairs, default: any whitespace, including
+tabs. Consecutive separators are accepted. A separator escaped with a
+backslash does not end an unquoted value, and the backslash is kept.
+
+In the legacy format, the separator can also be given as extra data, for
+example ``%field:name-value-list:,%``.
+
+assignator
+~~~~~~~~~~
+A single character between key and value, default: ``=``. By default,
+keys may only contain alphanumeric characters, ``.``, ``_`` and ``-``.
+When set, even to ``=``, keys may contain any character except the
+assignator, spaces included.
+
+ignore_whitespaces
+~~~~~~~~~~~~~~~~~~
+Boolean, default: ``false``. If ``true``, whitespace is ignored before
+a key, after the assignator, at the end of an unquoted value and before
+a custom separator. Whitespace between a key and the assignator is only
+ignored when ``assignator`` is set. The content of quoted values is kept
+as is.
+
+unescape
+~~~~~~~~
+Boolean, default: ``false``. If ``true``, ``\\`` and escaped quotes
+(``\"`` or ``\'``, matching the value's quotes) are unescaped in quoted
+values. Other sequences and unquoted values are kept as is.
+
+Examples
+........
+
+Rule (condensed format)::
+
+    rule=:%field:name-value-list%
+
+Data::
+
+    name1=value1 name2="value 2" name3=
+
+Result::
+
+    { "field": { "name1": "value1", "name2": "value 2", "name3": "" } }
+
+Rule with a custom separator and assignator::
+
+    rule=:%{"name":"field", "type":"name-value-list", "separator":",", "assignator":":", "ignore_whitespaces":true}%
+
+Data::
+
+    name1: value1, name2 : 'value 2'
+
+Result::
+
+    { "field": { "name1": "value1", "name2": "value 2" } }
+
+Rule with unescaping of quoted values::
+
+    rule=:%{"name":"field", "type":"name-value-list", "unescape":true}%
+
+Data::
+
+    msg="say \"hi\"" path='C:\\temp'
+
+Result::
+
+    { "field": { "msg": "say \"hi\"", "path": "C:\\temp" } }
+
 cisco-interface-spec
 ####################
 
@@ -1090,6 +1208,47 @@ Result::
 Unknown flags are rejected as invalid configuration. This is a potential
 backward-compatibility change for malformed rulebases that previously used
 extra ``json`` parser flags which were silently ignored.
+
+xml
+###
+This parses one XML document from the message. It is available when
+liblognorm is built with ``--enable-xml``. The document must start at
+the field offset with ``<``. It runs up to the last ``>`` of the
+message; anything after that byte is left for the rest of the rule.
+
+The value is an object keyed by the root element. An element with no
+element children becomes a string holding its text. An element with
+element children becomes an object, and its own text is not stored.
+Names are local names: a namespace prefix is dropped. Attributes are
+not stored. When an element has several children with the same name,
+the last one is stored. A field named ``.`` puts the root element at
+the top of the event.
+
+A ``%.:xml%`` rule that carries ``rewrite=`` lines stores only the
+elements and attributes it maps, under their destination names. See
+`JSON key rewrite`_.
+
+Example
+.......
+
+Rule (compact format)::
+
+    rule=:%field:xml%
+
+Data::
+
+   <note><to>alice</to><from>bob</from></note>
+
+Result::
+
+   { "field": { "note": { "to": "alice", "from": "bob" } } }
+
+Input that is not one well-formed document is a no-match: a missing or
+mismatched end tag, an undeclared entity, nesting deeper than the
+libxml2 limit, bytes that are not XML. A document that carries a
+``DOCTYPE`` is refused as well, so no entity is ever declared or
+expanded and no external entity or DTD is read. The parser does not use
+the network. The size of a text node is bounded by the message.
 
 alternative
 ###########
@@ -1349,6 +1508,132 @@ they cannot be derived from variable fields. Syntax is as following::
 Field value should always be enclosed in double quote marks.
 
 There can be multiple annotations for the same tag.
+
+JSON key rewrite
+----------------
+
+``rewrite=`` renames keys of an inlined JSON object (``%.:json%``),
+elements and attributes of an inlined XML document (``%.:xml%``), the
+header fields and extension keys of a CEF record (``%:cef%``) and
+names of a name-value list (``%:name-value-list%``) as those keys are
+stored. It does not add a constant. It is not applied to a named
+``%field:json%`` or ``%field:xml%`` value or to fields the rule parses
+itself. ``annotate=`` is unchanged.
+
+::
+
+    rewrite=<tag>:<source key>=<destination key>[|<transform>]...
+
+The source key is the dotted path the JSON walker already builds
+(``alert.signature_id``, ``src_ip``). One mapping per line. A key with
+no mapping is not stored. A transform changes a string value before it
+is stored; see `Value transforms`_.
+A rule with no ``rewrite=`` line stores every key, as before. A dotted
+destination such as ``source.ip`` is one key on the standard parser
+(``"source.ip"``); TurboVM nests it (``{"source":{"ip":...}}``), as it does
+for every dotted field name. The values are the same on both.
+
+The tag is any tag ``rule=`` accepts that contains no whitespace
+(``cisco-asa`` works). A name is at most 511 bytes. It may contain
+letters, digits, ``_``, ``.``, ``@`` and ``-``. Space around ``:`` and
+``=`` is permitted. A ``#`` starts a comment and the rest of the line is
+ignored. Giving one source key two destinations is rejected, for the
+same tag and across the tags of one rule (``rule=a,b:``). Repeating
+the same mapping is ignored.
+
+The tag has to sit on one rule whose ``%.:json%``, ``%.:xml%``,
+``%:cef%`` or ``%:name-value-list%`` parser is not shared with a longer
+rule. Otherwise the rulebase is rejected.
+
+For CEF, the source keys are the extension names (``src``, ``act``)
+and the names of the six header fields: ``DeviceVendor``,
+``DeviceProduct``, ``DeviceVersion``, ``SignatureID``, ``Name`` and
+``Severity``. With a table the parser value is flat: there is no
+``Extensions`` object, and each mapped header field or extension is
+stored under its destination. For ``%.:cef%`` that is the root of the
+event, so ``rewrite=cef:src=source.ip`` gives ``source.ip``; for
+``%cef:cef%`` it is ``cef.source.ip``. Unmapped header fields and
+extensions are not stored. When an extension and a header field map
+to the same destination, the extension is stored last and wins; the
+same holds for two extensions. A ``%:cef%`` rule with no ``rewrite=``
+line keeps the six header keys and the ``Extensions`` object.
+
+For XML, the source key of an element is its dotted path from the root
+element, built from local names (a namespace prefix is dropped):
+``Event.System.EventID``. Only an element with no element children has
+a value, its text. The source key of an attribute is the path of its
+element, a dot, ``@`` and the attribute's local name:
+``Event.System.Provider.@Name``. Attributes are reachable only this
+way; the element tree stored without ``rewrite=`` does not carry them.
+Each element with no element children and each attribute is one hash
+probe. When the same path occurs more than once, for example repeated
+sibling elements, the last value is stored, as in the element tree. An
+element that is absent stores nothing, and elements may come in any
+order. A path longer than 511 bytes cannot be mapped and is skipped.
+The rules for malformed and hostile input are those of the ``xml``
+field type.
+
+::
+
+    rewrite=alert:src_ip=source.ip
+    rewrite=alert:proto=network.transport|lower
+    annotate=alert:+event.action="ids_alert"
+    rule=alert:%.:json%
+
+::
+
+    rewrite=cef:Name=event.action
+    rewrite=cef:Severity=event.severity
+    rewrite=cef:src=source.ip
+    rewrite=cef:proto=network.transport|lower
+    rule=cef:%.:cef%
+
+    rewrite=kv:src=source.ip
+    rewrite=kv:proto=network.transport|lower
+    rule=kv:%.:name-value-list%
+
+    rewrite=evt:Event.System.EventID=event.code
+    rewrite=evt:Event.System.Provider.@Name=event.provider
+    rewrite=evt:Event.System.Computer=host.name|lower
+    rule=evt:%.:xml%
+
+Value transforms
+................
+
+A transform follows the destination as ``|<name>``. A mapping takes at
+most one decoder, and ``|lower`` after it; the decoder runs first. The
+``decode`` field parameter applies the same transforms to a field the
+rule parses itself.
+
+``lower``
+    ASCII-lowercases the value.
+
+``mime``
+    Decodes RFC 2047 encoded words (``=?UTF-8?Q?r=C3=A9union?=``,
+    ``=?utf-8?B?w4p0cmU=?=``) anywhere in the value. Text around the
+    words is kept; whitespace between two adjacent words is dropped.
+    The charsets are UTF-8, US-ASCII, ISO-8859-1, ISO-8859-15 and
+    Windows-1252; a word in another charset is kept as it was read.
+    This is the form mail gateways use for a subject or a file name.
+
+``qp``
+    Decodes a quoted-printable value (RFC 2045) read as UTF-8: ``=XX``
+    is a byte and ``=`` at a line end is a soft line break.
+
+``base64``
+    Decodes a base64 value; whitespace inside it is ignored.
+
+A value is stored as it was read when it does not decode: not base64,
+no encoded word, or a result that is not valid UTF-8 or contains a NUL
+byte. In a CEF extension the CEF escapes are removed first, so
+``msg=\=?UTF-8?Q?caf\=C3\=A9?\=`` gives ``café``.
+
+::
+
+    rewrite=esa:msg=email.subject|mime
+    rewrite=esa:suser=email.from.address|lower
+    rule=esa:%.:cef%
+
 
 Examples
 --------

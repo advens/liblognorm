@@ -8,21 +8,7 @@
  *
  * This file is part of liblognorm.
  *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public
- * License along with this library; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- *
- * A copy of the LGPL v2.1 can be found in the file "COPYING" in this distribution.
+ * Released under ASL 2.0.
  */
 /* config.h MUST precede the system headers: it defines _GNU_SOURCE, which is what
  * makes glibc's <stdlib.h> declare strtod_l (modern glibc has no <xlocale.h>).
@@ -31,6 +17,8 @@
 #include "turbo_vm.h"
 #include "turbo_vm_opt.h"
 #include "turbo_simd.h"
+#include "rewrite.h"
+#include "transform.h"
 /* enum FMT_MODE value FMT_AS_TIMESTAMP_UX_MS; kept in lockstep with parser.c. */
 #define FMT_MODE_TIMESTAMP_UX_MS 3
 #include <string.h>
@@ -41,6 +29,9 @@
 #include <time.h>
 #include <locale.h>
 #include <json.h>
+#ifdef FEATURE_XML
+#include "parser.h"
+#endif
 json_object *ln_turbo_field_json(const ln_fast_field_t *f);
 #if defined(__has_include)
 # if __has_include(<xlocale.h>)
@@ -98,6 +89,9 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_FIELD_STR_TO:   return "FIELD_STR_TO";
 	case OP_FIELD_REST:     return "FIELD_REST";
 	case OP_FIELD_JSON:     return "FIELD_JSON";
+	case OP_FIELD_XML:      return "FIELD_XML";
+	case OP_BIND:           return "BIND";
+	case OP_KEEP_LAST:      return "KEEP_LAST";
 	case OP_FIELD_MAC:      return "FIELD_MAC";
 	case OP_FIELD_DATE:     return "FIELD_DATE";
 	case OP_FIELD_TIME:     return "FIELD_TIME";
@@ -106,14 +100,16 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_REPEAT:         return "REPEAT";
 	case OP_FIELD_REGEX:    return "FIELD_REGEX";
 	case OP_FIELD_NAME_VALUE: return "FIELD_NAME_VALUE";
+	case OP_FIELD_STRING:   return "FIELD_STRING";
 	case OP_SKIP_SPACE:     return "SKIP_SPACE";
-	case OP_SKIP_SPACE1:    return "SKIP_SPACE1";
+	case OP_SKIP_SPACE0:    return "SKIP_SPACE0";
 	case OP_SKIP_N:         return "SKIP_N";
 	case OP_SKIP_TO:        return "SKIP_TO";
 	case OP_SKIP_PAST:      return "SKIP_PAST";
 	case OP_SKIP_LINE:      return "SKIP_LINE";
 	case OP_TAG:            return "TAG";
 	case OP_RULE_ID:        return "RULE_ID";
+	case OP_FIELD_XF:       return "FIELD_XF";
 	case OP_STATIC_FIELD:   return "STATIC_FIELD";
 	case OP_CTX_PUSH:       return "CTX_PUSH";
 	case OP_CTX_POP:        return "CTX_POP";
@@ -148,15 +144,66 @@ ln_opcode_name(ln_opcode_t op)
  *
  * @return 0 and *out_len = value length on success, -1 on no match.
  */
-static inline int
+static __attribute__((noinline)) int
 parse_string_to(const char *ip, size_t rem, const char *delim, size_t dlen,
 				size_t *out_len)
 {
-	size_t i;
+	size_t i = 1, last;
 
 	if (dlen < 2 || rem <= dlen) return -1;
+	last = rem - dlen;	/* last offset the delimiter can start at */
 
-	for (i = 1; i + dlen <= rem; i++) {
+	/* 16 candidate offsets at a time: keep those where both the first and
+	 * the last delimiter byte match, then compare the bytes between. */
+#if defined(LN_SIMD_NEON)
+	{
+		const uint8x16_t f = vdupq_n_u8((uint8_t)delim[0]);
+		const uint8x16_t l = vdupq_n_u8((uint8_t)delim[dlen - 1]);
+
+		for (; i + 15 <= last; i += 16) {
+			const uint8x16_t m = vandq_u8(
+				vceqq_u8(vld1q_u8((const uint8_t *)ip + i), f),
+				vceqq_u8(vld1q_u8((const uint8_t *)ip + i + dlen - 1), l));
+			uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+				vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0)
+				& 0x8888888888888888ULL;
+
+			while (bits != 0) {
+				const size_t k = (size_t)__builtin_ctzll(bits) >> 2;
+
+				if (memcmp(ip + i + k + 1, delim + 1, dlen - 2) == 0) {
+					*out_len = i + k;
+					return 0;
+				}
+				bits &= bits - 1;
+			}
+		}
+	}
+#elif defined(LN_SIMD_SSE42)
+	{
+		const __m128i f = _mm_set1_epi8(delim[0]);
+		const __m128i l = _mm_set1_epi8(delim[dlen - 1]);
+
+		for (; i + 15 <= last; i += 16) {
+			unsigned bits = (unsigned)_mm_movemask_epi8(_mm_and_si128(
+				_mm_cmpeq_epi8(_mm_loadu_si128(
+					(const __m128i *)(const void *)(ip + i)), f),
+				_mm_cmpeq_epi8(_mm_loadu_si128(
+					(const __m128i *)(const void *)(ip + i + dlen - 1)), l)));
+
+			while (bits != 0) {
+				const size_t k = (size_t)__builtin_ctz(bits);
+
+				if (memcmp(ip + i + k + 1, delim + 1, dlen - 2) == 0) {
+					*out_len = i + k;
+					return 0;
+				}
+				bits &= bits - 1;
+			}
+		}
+	}
+#endif
+	for (; i <= last; i++) {
 		if (ip[i] == delim[0] && memcmp(ip + i, delim, dlen) == 0) {
 			*out_len = i;
 			return 0;
@@ -205,9 +252,12 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_MATCH:
 	case OP_TAG:
 	case OP_RULE_ID:
+	case OP_FIELD_XF:
 	case OP_CTX_PUSH:
 	case OP_CTX_NEST:
+	case OP_KEEP_LAST:
 	case OP_FIELD_WORD:
+	case OP_FIELD_STRING:
 	case OP_FIELD_INT:
 	case OP_FIELD_UINT:
 	case OP_FIELD_FLOAT:
@@ -217,6 +267,7 @@ ln_instr_disasm(const ln_instr_t *inst, char *buf, size_t len)
 	case OP_FIELD_QUOTED:
 	case OP_FIELD_REST:
 	case OP_FIELD_JSON:
+	case OP_FIELD_XML:
 	case OP_FIELD_MAC:
 	case OP_FIELD_DATE:
 	case OP_FIELD_TIME:
@@ -341,7 +392,10 @@ ln_vm_reset(ln_vm_t *vm)
 	vm->ip = NULL;
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
+	vm->keep_dropped = 0;
+	vm->bind_line0 = vm->bind_seq;
 	vm->field_ctx_sp = 0;
+	vm->sub_floor = 0;
 	vm->result = NULL;
 	vm->instr_count = 0;
 	vm->backtrack_count = 0;
@@ -502,12 +556,6 @@ turbo_scan_rfc3164(const unsigned char *p, size_t orglen, size_t *parsed,
 
 	if (len > 0 && *p == ':') { ++p; --len; }        /* tolerated extra colon */
 
-	{
-		struct tm tm;
-		const time_t now = time(NULL);
-		gmtime_r(&now, &tm);
-		d->year = tm.tm_year + 1900;                 /* RFC3164 carries no year */
-	}
 	*parsed = orglen - len;
 	return 0;
 }
@@ -581,8 +629,29 @@ ln_turbo_date2unix(const int kind, const char *const str, const size_t strLen,
 	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, parsed, &d)
 	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, parsed, &d);
 	if (r != 0) return -1;
+	if (kind != 1) {
+		struct tm tm;
+		const time_t now = time(NULL);
+
+		gmtime_r(&now, &tm);
+		d.year = tm.tm_year + 1900;                  /* RFC3164 carries no year */
+	}
 	*ts = turbo_date_to_unix(&d, ms);
 	return 0;
+}
+
+/* Length of the date-rfc3164 (kind 0) or date-rfc5424 (kind 1) at str, by
+ * the standard parser's grammar, ranges included. 0 if there is none. */
+static size_t
+turbo_date_span(const int kind, const char *const str, const size_t strLen)
+{
+	turbo_date_t d;
+	size_t parsed = 0;
+	const int r = (kind == 1)
+	  ? turbo_scan_rfc5424((const unsigned char *)str, strLen, &parsed, &d)
+	  : turbo_scan_rfc3164((const unsigned char *)str, strLen, &parsed, &d);
+
+	return r == 0 ? parsed : 0;
 }
 
 /*============================================================================
@@ -590,7 +659,7 @@ ln_turbo_date2unix(const int kind, const char *const str, const size_t strLen,
  *============================================================================*/
 
 static inline bool
-vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
+vm_push_field_ctx_ex(ln_vm_t *vm, const char *name, bool is_nested, bool rebound)
 {
 	ln_field_ctx_t *ctx;
 	bool discard;
@@ -658,7 +727,8 @@ vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
 	 * stored as name.date / name.time and the serializer then replaced
 	 * the scalar with a nested object.
 	 */
-	if (!discard && name != NULL && name[0] != '\0'
+	if (!discard && !rebound && name != NULL && name[0] != '\0'
+	    && !(name[0] == '.' && name[1] == '\0')
 	    && vm->result != NULL && vm->result->n_fields != 0) {
 		size_t nl = strlen(name);
 		if (nl <= UINT16_MAX
@@ -679,6 +749,12 @@ vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
 	return true;
 }
 
+static inline bool
+vm_push_field_ctx(ln_vm_t *vm, const char *name, bool is_nested)
+{
+	return vm_push_field_ctx_ex(vm, name, is_nested, false);
+}
+
 static const char *vm_build_field_name(ln_vm_t *vm, const char *name, uint16_t *out_len);
 
 static inline bool
@@ -697,19 +773,16 @@ vm_pop_field_ctx(ln_vm_t *vm)
 	 * A named parser that stored nothing still yields an (empty) object in the
 	 * standard parser: a custom type whose members are all "-", or one whose
 	 * matching alternative is an empty literal. Emitting nothing here would
-	 * make the field absent instead of empty. Popped first, so the name is
-	 * built against the enclosing context.
+	 * make the field absent instead of empty. A context stores its whole
+	 * path (vm_push_field_ctx composes it under a named parent), so the
+	 * name is used as is; prefixing it again gave f.f.Extensions.
 	 */
 	if (!closed->discard && closed->name != NULL && closed->name[0] != '\0'
 	    && !(closed->name[0] == '.' && closed->name[1] == '\0')
 	    && vm->result != NULL
-	    && vm->result->n_fields == closed->n_fields_at_push) {
-		uint16_t nlen;
-		const char *full = vm_build_field_name(vm, closed->name, &nlen);
-
-		if (full != NULL && full[0] != '\0')
-			ln_fast_add_rawjson_static(vm->result, full, nlen, "{}", 2);
-	}
+	    && vm->result->n_fields == closed->n_fields_at_push)
+		ln_fast_add_rawjson_static(vm->result, closed->name,
+					   closed->name_len, "{}", 2);
 
 	TRACE("[CTX] pop (sp=%u)\n", vm->field_ctx_sp);
 
@@ -810,6 +883,20 @@ vm_commit_call(ln_vm_t *vm)
 	while (vm->fork_sp > 0
 	       && vm->forks[vm->fork_sp - 1].call_sp > vm->call_sp)
 		vm->fork_sp--;
+}
+
+/* Lowest field index a last-wins store may overwrite in place. Fields below
+ * it were stored before a point the VM can still roll n_fields back to (the
+ * latest fork, or the start of the running repeat iteration), and an
+ * overwrite would survive that rollback. */
+static inline uint32_t
+vm_field_floor(const ln_vm_t *vm)
+{
+	uint32_t floor = vm->sub_floor;
+
+	if (vm->fork_sp > 0 && vm->forks[vm->fork_sp - 1].n_fields > floor)
+		floor = vm->forks[vm->fork_sp - 1].n_fields;
+	return floor;
 }
 
 static int vm_repeat(ln_vm_t *vm, const ln_instr_t *inst);
@@ -1026,6 +1113,144 @@ cef_name_ok(const char *s, size_t n)
 	return 1;
 }
 
+/* Lengths of the six CEF header names, the rewrite= source keys for the
+ * header fields. Same order as the header name arrays of both dispatchers. */
+static const uint8_t cef_hdr_lens[6] = { 12, 13, 13, 11, 4, 8 };
+
+/* ASCII lowercase in place. */
+static inline void
+vm_ascii_lower(char *s, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (s[i] >= 'A' && s[i] <= 'Z')
+			s[i] = (char)(s[i] + 32);
+	}
+}
+
+/* |lower alone: an arena copy from the first uppercase letter on, or val
+ * itself when it has none. NULL on arena failure. */
+static inline const char *
+vm_lower_value(ln_vm_t *vm, const char *val, size_t len)
+{
+	size_t i = 0;
+	char *copy;
+
+	while (i < len && !(val[i] >= 'A' && val[i] <= 'Z'))
+		i++;
+	if (i == len)
+		return val;
+	copy = (char *)ln_arena_alloc(vm->arena, len);
+	if (copy == NULL)
+		return NULL;
+	memcpy(copy, val, len);
+	vm_ascii_lower(copy + i, len - i);
+	return copy;
+}
+
+/* The value after the LN_XF_* transforms in xf: a new arena copy, or val
+ * itself when there is nothing to change. NULL on arena failure. */
+static __attribute__((noinline)) const char *
+vm_xf_value(ln_vm_t *vm, unsigned xf, const char *val, size_t len,
+	    size_t *out_len)
+{
+	size_t cap, n;
+	char *buf;
+
+	*out_len = len;
+	if (xf == LN_XF_LOWER)
+		return vm_lower_value(vm, val, len);
+	if (xf == 0 || len == 0 || !ln_xf_may_change(xf, val, len))
+		return val;
+	cap = ln_xf_bound(xf, len);
+	if (cap == 0)
+		return val;
+	buf = (char *)ln_arena_alloc(vm->arena, cap);
+	if (buf == NULL)
+		return NULL;
+	if (!ln_xf_apply(xf, val, len, buf, cap, &n))
+		return val;
+	*out_len = n;
+	return buf;
+}
+
+/* "decode" on a field: transform the string the previous parser stored.
+ * A parser that stored nothing, or stored a number or an object, leaves
+ * the last field alone; so does a value that does not decode. */
+static NOINLINE COLD_FUNC void
+vm_field_xf(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	ln_fast_field_t *f;
+	const char *name, *val, *out;
+	uint16_t nlen;
+	size_t len, n;
+	uint8_t flags;
+
+	if (r == NULL || r->n_fields == 0)
+		return;
+	f = &r->fields[r->n_fields - 1];
+	if (f->type == LN_FTYPE_STRING_INLINE) {
+		val = f->v.inl;
+		len = strnlen(f->v.inl, LN_FAST_INLINE_SIZE);
+	} else if (f->type == LN_FTYPE_STRING
+		   && !(f->flags & LN_FFIELD_RAW_JSON)) {
+		val = f->v.str.ptr;
+		len = f->v.str.len;
+	} else {
+		return;
+	}
+	name = vm_build_field_name(vm, turbo_iname(vm, inst, inst->data.str),
+				   &nlen);
+	if (name == NULL || f->name_len != nlen
+	    || memcmp(f->name, name, nlen) != 0)
+		return;
+	out = vm_xf_value(vm, inst->aux, val, len, &n);
+	if (out == NULL || out == val)
+		return;
+	flags = f->flags;
+	ln_fast_store_string(f, f->name, f->name_len, out, (uint32_t)n);
+	f->flags = flags;
+}
+
+/* Store one value under its rewrite destination: a CEF header field or
+ * extension, a name-value pair, or an XML element or attribute. Called
+ * only when the lookup hit; a miss stores nothing. first_field is n_fields
+ * when the parser started; see ln_fast_set_rewritten_string. The value must
+ * outlive the result (input span or arena). */
+static int
+vm_store_rewritten(ln_vm_t *vm, const struct ln_rw_ent *e,
+		   const char *val, size_t val_len, uint32_t first_field)
+{
+	const char *full_name;
+	uint16_t full_len;
+	char *name;
+	size_t n = val_len;
+	const char *v;
+
+	if (e->xf == 0)
+		v = val;
+	else if (e->xf == LN_XF_LOWER)
+		v = vm_lower_value(vm, val, val_len);
+	else
+		v = vm_xf_value(vm, e->xf, val, val_len, &n);
+	if (v == NULL)
+		return -1;
+	name = ln_arena_strndup(vm->arena, e->dst, e->dlen);
+	if (name == NULL)
+		return -1;
+	if (vm->result == NULL)
+		return 0;
+	full_name = vm_build_field_name(vm, name, &full_len);
+	if (full_name == NULL || full_name[0] == '\0')
+		return 0;
+	if (ln_fast_set_rewritten_string(vm->result, first_field, full_name, full_len,
+					 v, (uint32_t)n) != 0)
+		return -1;
+	return 0;
+}
+
 /*
  * Remove CEF escape characters. A header field escapes only the delimiter and
  * the backslash itself; an extension value additionally spells a newline as
@@ -1081,6 +1306,40 @@ cef_unescape(ln_vm_t *vm, const char *const s, const size_t len,
 				return -1;
 			dst[di++] = c;
 		}
+	}
+	*out = dst;
+	*out_len = di;
+	return 0;
+}
+
+/*
+ * name-value-list "unescape": drop the backslash before the value's own quote
+ * character or before another backslash, as the walker does. Other sequences
+ * are kept verbatim. A value without a backslash is returned in place; an
+ * unescaped one is copied into the arena.
+ *
+ * Returns 0 on success, -1 if the arena is exhausted.
+ */
+static int
+nv_unescape(ln_vm_t *vm, const char *const s, const size_t len,
+	    const char quote, const char **const out, size_t *const out_len)
+{
+	char *dst;
+	size_t si, di = 0;
+
+	if (len == 0 || ln_simd_find_char(s, len, '\\') >= len) {
+		*out = s;
+		*out_len = len;
+		return 0;
+	}
+	dst = (char *)ln_arena_alloc(vm->arena, len);
+	if (dst == NULL)
+		return -1;
+	for (si = 0; si < len; si++) {
+		if (s[si] == '\\' && si + 1 < len
+		    && (s[si + 1] == '\\' || s[si + 1] == quote))
+			si++;
+		dst[di++] = s[si];
 	}
 	*out = dst;
 	*out_len = di;
@@ -1193,6 +1452,41 @@ parse_kernel_timestamp(const char *c, size_t len, size_t *out_len)
 	return 0;
 }
 
+/* a[0..n) == b[0..n) for an inline literal (n <= LN_INSTR_MAX_INLINE).
+ * Loads of 8, 4 or 1 bytes that may overlap and never leave either
+ * buffer; most literals are a few bytes, where a call to memcmp() costs
+ * more than the compare. */
+static ALWAYS_INLINE bool
+lit_eq(const char *a, const char *b, size_t n)
+{
+	uint64_t x, y;
+	uint32_t u, v;
+	size_t i;
+
+	if (n >= 8) {
+		for (i = 0; i + 8 < n; i += 8) {
+			memcpy(&x, a + i, 8);
+			memcpy(&y, b + i, 8);
+			if (x != y)
+				return false;
+		}
+		memcpy(&x, a + n - 8, 8);
+		memcpy(&y, b + n - 8, 8);
+		return x == y;
+	}
+	if (n >= 4) {
+		memcpy(&u, a, 4);
+		memcpy(&v, b, 4);
+		x = u ^ v;
+		memcpy(&u, a + n - 4, 4);
+		memcpy(&v, b + n - 4, 4);
+		return (x | (u ^ v)) == 0;
+	}
+	if (n == 0)
+		return true;
+	return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+
 static inline bool
 vm_add_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 {
@@ -1213,26 +1507,244 @@ vm_add_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
 	return ln_fast_add_string_static(vm->result, full_name, name_len, val, len) == 0;
 }
 
-/* Last-wins string field. CEF extensions use json_object_object_add, which
- * replaces a name already present (HTML in a value can mint a second href=). */
-static inline bool
-vm_set_string_field(ln_vm_t *vm, const char *name, const char *val, size_t len)
+/*
+ * string field. The scan skips every byte its class does not stop on, 16
+ * at a time when the class fits shufti tables, and runs the standard
+ * parser's per-byte rules only on the bytes it stops on: the end quote, a
+ * backslash, a space outside quotes and a byte matching.permitted refuses.
+ */
+static inline size_t
+str_skip(const char *p, size_t n, const struct ln_str_cls *c)
 {
-	uint16_t name_len;
-	const char *full_name;
+	size_t i = 0;
 
-	if (!vm->result) return true;
+#if defined(LN_SIMD_NEON)
+	if (c->simd) {
+		const uint8x16_t lo = vld1q_u8(c->lo);
+		const uint8x16_t hi = vld1q_u8(c->hi);
+		const uint8x16_t nib = vdupq_n_u8(0x0f);
 
-	full_name = vm_build_field_name(vm, name, &name_len);
-	if (!full_name || !full_name[0]) return true;
+		while (i + 16 <= n) {
+			const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+			const uint8x16_t go = vtstq_u8(
+				vqtbl1q_u8(lo, vandq_u8(v, nib)),
+				vqtbl1q_u8(hi, vshrq_n_u8(v, 4)));
+			const uint64_t stop = ~vget_lane_u64(vreinterpret_u64_u8(
+				vshrn_n_u16(vreinterpretq_u16_u8(go), 4)), 0);
 
-	return ln_fast_set_string_static(vm->result, full_name, name_len, val, len) == 0;
+			if (stop != 0)
+				return i + ((size_t)__builtin_ctzll(stop) >> 2);
+			i += 16;
+		}
+	}
+#elif defined(LN_SIMD_SSE42)
+	if (c->simd) {
+		const __m128i lo = _mm_loadu_si128((const __m128i *)(const void *)c->lo);
+		const __m128i hi = _mm_loadu_si128((const __m128i *)(const void *)c->hi);
+		const __m128i nib = _mm_set1_epi8(0x0f);
+		const __m128i zero = _mm_setzero_si128();
+
+		while (i + 16 <= n) {
+			const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+			const __m128i go = _mm_and_si128(
+				_mm_shuffle_epi8(lo, _mm_and_si128(v, nib)),
+				_mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(v, 4), nib)));
+			const unsigned stop = (unsigned)_mm_movemask_epi8(
+				_mm_cmpeq_epi8(go, zero));
+
+			if (stop != 0)
+				return i + (size_t)__builtin_ctz(stop);
+			i += 16;
+		}
+	}
+#endif
+	while (i < n && !c->stop[(unsigned char)p[i]])
+		i++;
+	return i;
+}
+
+/* Undo the escapes the scan found, as the standard parser does on its copy:
+ * drop each backslash and the first of each doubled end quote. The copy
+ * stops at a NUL byte, like the strndup() there. */
+static const char *
+str_unescape(ln_vm_t *vm, const struct ln_str_spec *sp, const char *v,
+	     size_t len, size_t *out_len)
+{
+	char *const d = (char *)ln_arena_alloc(vm->arena, len + 1);
+	size_t j, o = 0;
+
+	if (d == NULL)
+		return NULL;
+	len = strnlen(v, len);
+	for (j = 0; j < len; j++) {
+		const char c = v[j];
+
+		if ((sp->esc_double && c == (char)sp->qchar_end && j + 1 < len
+		     && v[j + 1] == (char)sp->qchar_end)
+		    || (sp->esc_backslash && c == '\\')) {
+			if (++j == len)
+				break;
+		}
+		d[o++] = v[j];
+	}
+	d[o] = '\0';
+	*out_len = o;
+	return d;
+}
+
+/* Offset of the first byte equal to a or b, or n. */
+static ALWAYS_INLINE size_t
+str_find2(const char *p, size_t n, char a, char b)
+{
+	size_t i = 0;
+
+#if defined(LN_SIMD_NEON)
+	const uint8x16_t av = vdupq_n_u8((uint8_t)a);
+	const uint8x16_t bv = vdupq_n_u8((uint8_t)b);
+
+	while (i + 16 <= n) {
+		const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+		const uint8x16_t m = vorrq_u8(vceqq_u8(v, av), vceqq_u8(v, bv));
+		const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+			vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+
+		if (bits != 0)
+			return i + ((size_t)__builtin_ctzll(bits) >> 2);
+		i += 16;
+	}
+#elif defined(LN_SIMD_SSE42)
+	const __m128i av = _mm_set1_epi8(a);
+	const __m128i bv = _mm_set1_epi8(b);
+
+	while (i + 16 <= n) {
+		const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+		const unsigned m = (unsigned)_mm_movemask_epi8(_mm_or_si128(
+			_mm_cmpeq_epi8(v, av), _mm_cmpeq_epi8(v, bv)));
+
+		if (m != 0)
+			return i + (size_t)__builtin_ctz(m);
+		i += 16;
+	}
+#endif
+	while (i < n && p[i] != a && p[i] != b)
+		i++;
+	return i;
+}
+
+/* Inline path of OP_FIELD_STRING (see LN_INSTR_F_STR_PLAIN). Returns the
+ * bytes consumed and sets *voff and *vlen to the value, or returns 0 when
+ * the full rules must decide. */
+static ALWAYS_INLINE size_t
+str_plain_len(const ln_instr_t *inst, const char *p, size_t n,
+	      size_t *voff, size_t *vlen)
+{
+	const char bs = (inst->flags & LN_INSTR_F_STR_BS) ? '\\' : ' ';
+	size_t k;
+
+	if (!(inst->flags & LN_INSTR_F_STR_PLAIN) || n == 0)
+		return 0;
+	if (!(inst->flags & LN_INSTR_F_STR_NOQUOTE)
+	    && p[0] == (char)inst->data.bytes[LN_STR_QBEGIN]) {
+		const char qe = (char)inst->data.bytes[LN_STR_QEND];
+
+		k = 1 + (bs == ' ' ? ln_simd_find_char(p + 1, n - 1, qe)
+			 : str_find2(p + 1, n - 1, qe, bs));
+		if (k >= n || p[k] != qe || (k + 1 < n && p[k + 1] != ' '))
+			return 0;
+		*voff = 1;
+		*vlen = k - 1;
+		return k + 1;
+	}
+	k = bs == ' ' ? ln_simd_find_char(p, n, ' ') : str_find2(p, n, ' ', bs);
+	if (k == 0 || (k != n && p[k] != ' '))
+		return 0;
+	*voff = 0;
+	*vlen = k;
+	return k;
+}
+
+static __attribute__((noinline)) int
+vm_field_string(ln_vm_t *vm, const ln_instr_t *inst, const char *p, size_t n,
+		size_t *consumed)
+{
+	const struct ln_str_spec *sp;
+	const struct ln_str_cls *cls;
+	const char *val;
+	size_t i = 0, parsed, vlen;
+	int quoted = 0, had_end = 0, had_esc = 0;
+
+	if (UNLIKELY(inst->aux >= vm->prog->n_str_specs))
+		return -1;
+	sp = &vm->prog->str_specs[inst->aux];
+	if (n == 0)
+		return -1;
+	if (sp->quote_mode == 2 || (sp->quote_mode == 0
+				    && (unsigned char)p[0] == sp->qchar_begin)) {
+		if ((unsigned char)p[0] != sp->qchar_begin)
+			return -1;
+		quoted = 1;
+		i = 1;
+	}
+	cls = quoted ? &sp->quoted : &sp->unquoted;
+	for (;;) {
+		unsigned char c;
+
+		i += str_skip(p + i, n - i, cls);
+		if (i >= n)
+			break;
+		c = (unsigned char)p[i];
+		if (quoted && c == sp->qchar_end) {
+			if (sp->esc_double && i + 1 < n
+			    && (unsigned char)p[i + 1] == sp->qchar_end) {
+				had_esc = 1;
+				i++;
+			} else {
+				had_end = 1;
+				break;
+			}
+		}
+		if (p[i] == '\\' && i + 1 < n && sp->esc_backslash) {
+			had_esc = 1;
+			i++;
+		}
+		if (!quoted && p[i] == ' ')
+			break;
+		if (!sp->permitted[(unsigned char)p[i]])
+			break;
+		i++;
+	}
+	if ((quoted && !had_end) || i == 0)
+		return -1;
+	if (!sp->lazy) {
+		const size_t trm = quoted ? i + 1 : i;
+
+		if (trm != n && p[trm] != ' ')
+			return -1;
+	}
+	parsed = i + (size_t)had_end;
+	*consumed = parsed;
+
+	if (sp->dash_is_empty
+	    && ((quoted && parsed == 3 && p[0] == '"' && p[1] == '-' && p[2] == '"')
+		|| (!quoted && parsed == 1 && p[0] == '-'))) {
+		vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str), p, 0);
+		return 0;
+	}
+	val = quoted ? p + 1 : p;
+	vlen = quoted ? parsed - 2 : parsed;
+	if (UNLIKELY(had_esc)) {
+		val = str_unescape(vm, sp, val, vlen, &vlen);
+		if (val == NULL)
+			return -1;
+	}
+	vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str), val, vlen);
+	return 0;
 }
 
 /**
  * @brief Add integer field using fast result.
  */
-static inline bool
+static NOINLINE bool
 vm_add_int_field(ln_vm_t *vm, const char *name, int64_t val)
 {
 	uint16_t name_len;
@@ -1251,21 +1763,83 @@ vm_add_int_field(ln_vm_t *vm, const char *name, int64_t val)
 }
 
 /*
- * JSON null field, last-wins. A valueless iptables flag is a key with a
- * null value in the standard parser, not a key with an empty string.
+ * Full name of a key read from the message (name-value-list, checkpoint-lea,
+ * iptables, CEF extensions). Such a key is data: "-", "." and ".." are
+ * ordinary keys here, not the field-name directives vm_build_field_name()
+ * applies to names from the rulebase. Resolving them as directives let a
+ * log line drop a pair ("-") or write a value under the enclosing field's
+ * own name (".."), next to the object the parser builds there. The key is
+ * always placed under the current context, so it cannot leave it.
  */
+static const char *
+vm_build_key_name(ln_vm_t *vm, const char *key, uint16_t *out_len)
+{
+	const char *ctx_name;
+	uint16_t ctx_len;
+	size_t klen;
+	char *full;
+
+	*out_len = 0;
+	if (key == NULL)
+		return NULL;
+	if (vm->field_ctx_sp > 0 && vm->field_ctx[vm->field_ctx_sp - 1].discard)
+		return NULL;
+	klen = strlen(key);
+	ctx_name = vm_get_context_name(vm);
+	ctx_len = vm_get_context_name_len(vm);
+	if (ctx_name == NULL || ctx_len == 0
+	    || (ctx_len == 1 && ctx_name[0] == '.')) {
+		if (klen == 0 || klen > UINT16_MAX)
+			return NULL;
+		*out_len = (uint16_t)klen;
+		return key;
+	}
+	if ((size_t)ctx_len + 1 + klen > UINT16_MAX)
+		return NULL;
+	full = (char *)ln_arena_alloc(vm->arena, (size_t)ctx_len + 1 + klen + 1);
+	if (full == NULL)
+		return NULL;
+	memcpy(full, ctx_name, ctx_len);
+	full[ctx_len] = '.';
+	memcpy(full + ctx_len + 1, key, klen + 1);
+	*out_len = (uint16_t)(ctx_len + 1 + klen);
+	return full;
+}
+
+/* Last-wins string value under a key read from the message. CEF extensions
+ * use json_object_object_add, which replaces a name already present (HTML
+ * in a value can mint a second href=). */
 static inline bool
-vm_set_null_field(ln_vm_t *vm, const char *name)
+vm_set_key_string(ln_vm_t *vm, const char *key, const char *val, size_t len)
 {
 	uint16_t name_len;
 	const char *full_name;
 
 	if (!vm->result) return true;
 
-	full_name = vm_build_field_name(vm, name, &name_len);
-	if (!full_name || !full_name[0]) return true;
+	full_name = vm_build_key_name(vm, key, &name_len);
+	if (!full_name) return true;
 
-	return ln_fast_set_null_static(vm->result, full_name, name_len) == 0;
+	return ln_fast_set_string_static(vm->result, vm_field_floor(vm),
+					 full_name, name_len, val, len) == 0;
+}
+
+/* Last-wins null value under a key read from the message. A valueless
+ * iptables flag is a key with a null value in the standard parser, not a
+ * key with an empty string. */
+static inline bool
+vm_set_key_null(ln_vm_t *vm, const char *key)
+{
+	uint16_t name_len;
+	const char *full_name;
+
+	if (!vm->result) return true;
+
+	full_name = vm_build_key_name(vm, key, &name_len);
+	if (!full_name) return true;
+
+	return ln_fast_set_null_static(vm->result, vm_field_floor(vm),
+				       full_name, name_len) == 0;
 }
 
 /**
@@ -1338,9 +1912,11 @@ vm_checkpoint_lea(ln_vm_t *vm, const char *ctx_name, char term)
 			p++;
 		if (p + 1 >= end || *p != ':')
 			goto fail;
+		/* The name ends at the first colon; further colons belong to
+		 * the separator ("a:: b" is a = b). */
+		name_len = (size_t)(p - name_start);
 		while (p + 1 < end && p[1] == ':')
 			p++;
-		name_len = (size_t)(p - name_start);
 		p++;
 
 		while (p < end && *p == ' ')
@@ -1382,7 +1958,7 @@ vm_checkpoint_lea(ln_vm_t *vm, const char *ctx_name, char term)
 		arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
 		if (!arena_name)
 			goto fail;
-		vm_set_string_field(vm, arena_name, val_start, val_len);
+		vm_set_key_string(vm, arena_name, val_start, val_len);
 		n_pairs++;
 	}
 
@@ -1442,9 +2018,9 @@ vm_v2_iptables(ln_vm_t *vm, const char *ctx_name)
 			val_start = p;
 			val_len = ln_simd_find_space(p, (size_t)(end - p));
 			p += val_len;
-			if (!vm_set_string_field(vm, arena_name, val_start, val_len))
+			if (!vm_set_key_string(vm, arena_name, val_start, val_len))
 				goto fail;
-		} else if (!vm_set_null_field(vm, arena_name)) {
+		} else if (!vm_set_key_null(vm, arena_name)) {
 			goto fail;
 		}
 		n_pairs++;
@@ -1533,34 +2109,24 @@ parse_float(const char *buf, size_t len, size_t *out_len)
 	return 0;
 }
 
+/* hexnumber, as the standard parser reads it: "0x" (lower case), any
+ * number of hex digits, and a whitespace character right after them, which
+ * is not consumed. The value wraps like the standard parser's. */
 static inline int
 parse_hex(const char *buf, size_t len, int64_t *value, size_t *out_len)
 {
 	size_t i;
-	uint64_t val;
-	int ndigits;
+	uint64_t val = 0;
 
-	if (len < 3) return -1;
-	if (buf[0] != '0' || (buf[1] != 'x' && buf[1] != 'X')) return -1;
+	if (len < 2 || buf[0] != '0' || buf[1] != 'x') return -1;
 
-	i = 2;
-	val = 0;
-	ndigits = 0;
+	for (i = 2; i < len && isxdigit((unsigned char)buf[i]); i++) {
+		const unsigned char c = (unsigned char)buf[i];
 
-	while (i < len && isxdigit((unsigned char)buf[i])) {
-		char c;
-		int digit;
-		ndigits++;
-		if (ndigits > 16) return -1;  /* overflow: >16 hex digits exceeds uint64_t */
-		c = buf[i];
-		if (c >= '0' && c <= '9') digit = c - '0';
-		else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-		else digit = c - 'A' + 10;
-		val = val * 16 + digit;
-		i++;
+		val = val * 16
+		    + (uint64_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
 	}
-
-	if (i == 2) return -1;
+	if (i == 2 || i >= len || !isspace((unsigned char)buf[i])) return -1;
 	*value = (int64_t)val;
 	*out_len = i;
 	return 0;
@@ -1727,45 +2293,334 @@ vm_cisco_iface(ln_vm_t *vm, const char *ctx_name)
 	return 1;
 }
 
-static inline int
-parse_ipv6(const char *buf, size_t len, size_t *out_len)
-{
-	size_t i = 0;
+static const uint8_t ipv6_hex[256] = {
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,
+	0,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+};
 
-	/* Walker refuses unless two bytes remain, then may consume one
-	 * hex nibble ("c" in "client..."). Consumed length 1 is valid. */
-	if (len < 2) return -1;
-	while (i < len) {
-		if (isxdigit((unsigned char)buf[i])) {
-			i++;
-		} else if (buf[i] == ':') {
-			/* Walker accepts a colon at offset 0 only as "::".
-			 * "::1" and "::ffff:a.b.c.d" start that way. */
-			if (i == 0 && buf[1] != ':')
-				break;
-			i++;
-		} else if (buf[i] == '.' && i >= 2) {
-			while (i < len && (myisdigit(buf[i]) || buf[i] == '.'))
-				i++;
-			break;
+/* End of the hex block at i: up to four hex digits. */
+static inline size_t
+ipv6_block(const char *buf, size_t len, size_t i)
+{
+	const size_t lim = (len - i < 4) ? len : i + 4;
+
+	while (i < lim && ipv6_hex[(unsigned char)buf[i]])
+		i++;
+	return i;
+}
+
+/* The unrolled block scan is faster on x86-64 with gcc and clang. On
+ * AArch64 clang turns its last step into a conditional select, which
+ * makes the separator load wait for the digits; the plain loop is
+ * faster there. */
+#if defined(__x86_64__)
+#define IPV6_UNROLLED_BLOCK 1
+#else
+#define IPV6_UNROLLED_BLOCK 0
+#endif
+
+/* RFC 4291 section 2.2 text form, same grammar as the standard ipv6
+ * parser: eight blocks of one to four hex digits, or fewer with one
+ * "::", with an optional dotted IPv4 tail worth two blocks. A bare hex
+ * word ("dead", the "d" of "dsthost") is not an address. */
+static int
+parse_ipv6_exact(const char *buf, size_t len, size_t *out_len)
+{
+	const unsigned char *const s = (const unsigned char *)buf;
+	size_t i = 0;
+	int groups = 0;
+	int abbrev = 0;
+
+	if (len < 2)
+		return -1;
+	if (s[0] == ':') {
+		if (s[1] != ':')
+			return -1;
+		abbrev = 1;
+		i = 2;
+		if (i == len || !ipv6_hex[s[i]])
+			goto chk_ok;
+	}
+
+	for (;;) {
+		const size_t grp = i;
+		unsigned char ch;
+
+		if (IPV6_UNROLLED_BLOCK && len - i >= 6) {
+			/* The block, its separator and the byte after it are
+			 * in the buffer: no bounds check per byte. */
+			if (!ipv6_hex[s[i]])
+				return -1;	/* empty block, or ':' left dangling */
+			if (!ipv6_hex[s[i + 1]])
+				i += 1;
+			else if (!ipv6_hex[s[i + 2]])
+				i += 2;
+			else if (!ipv6_hex[s[i + 3]])
+				i += 3;
+			else
+				i += 4;
+			ch = s[i];
+			if (ch == ':') {
+				if (++groups == 8)
+					break;
+				if (s[i + 1] == ':') {
+					if (abbrev)
+						return -1;
+					abbrev = 1;
+					i += 2;
+					if (i == len || !ipv6_hex[s[i]])
+						break;
+				} else {
+					i++;
+				}
+				continue;
+			}
 		} else {
+			i = ipv6_block(buf, len, i);
+			if (i == grp)
+				return -1;
+			if (i == len) {
+				groups++;
+				break;
+			}
+			ch = s[i];
+			if (ch == ':') {
+				if (++groups == 8)
+					break;
+				if (i + 1 < len && s[i + 1] == ':') {
+					if (abbrev)
+						return -1;
+					abbrev = 1;
+					i += 2;
+					if (i == len || !ipv6_hex[s[i]])
+						break;
+				} else {
+					i++;
+				}
+				continue;
+			}
+		}
+		if (ch == '.') {
+			size_t v4;
+
+			if (groups + 2 > (abbrev ? 7 : 8))
+				return -1;
+			if (parse_ipv4(buf + grp, len - grp, &v4) != 0)
+				return -1;
+			i = grp + v4;
+			groups += 2;
 			break;
 		}
+		if (ipv6_hex[ch])
+			return -1;		/* five digits */
+		groups++;
+		break;
 	}
-	if (i == 0) return -1;
+
+chk_ok:
+	if (abbrev ? groups > 7 : groups != 8)
+		return -1;
 	*out_len = i;
 	return 0;
+}
+
+/*
+ * Common case in at most 32 bytes: the address is followed by another byte
+ * within the window, it has no block longer than four digits, no ":::", at
+ * most one "::" and fewer than eight blocks. Then the standard parser ends
+ * it at the first byte that is not a hex digit or ':' (or at the end of a
+ * trailing dotted IPv4 part), and only the "::", the first and the last
+ * bytes need checking: fewer than eight blocks need a "::", and a dotted
+ * tail without one needs exactly six blocks before it. Anything else goes
+ * to the exact scan. The masks hold one bit per byte.
+ */
+#if defined(LN_SIMD_NEON)
+static ALWAYS_INLINE void
+v6_classify(const char *buf, size_t len, uint32_t *h, uint32_t *c,
+	    uint32_t *d)
+{
+	static const uint8_t w[16] = { 1, 2, 4, 8, 16, 32, 64, 128,
+				       1, 2, 4, 8, 16, 32, 64, 128 };
+	const uint8x16_t wt = vld1q_u8(w);
+	const uint8x16_t v0 = vld1q_u8((const uint8_t *)buf);
+	const uint8x16_t v1 = len >= 32 ? vld1q_u8((const uint8_t *)buf + 16)
+					: vdupq_n_u8(0);
+#define V6_HEX(v) vorrq_u8( \
+		vcltq_u8(vsubq_u8((v), vdupq_n_u8('0')), vdupq_n_u8(10)), \
+		vcltq_u8(vsubq_u8(vorrq_u8((v), vdupq_n_u8(0x20)), \
+				  vdupq_n_u8('a')), vdupq_n_u8(6)))
+	const uint8x16_t h01 = vpaddq_u8(vandq_u8(V6_HEX(v0), wt),
+					 vandq_u8(V6_HEX(v1), wt));
+	const uint8x16_t c01 = vpaddq_u8(
+		vandq_u8(vceqq_u8(v0, vdupq_n_u8(':')), wt),
+		vandq_u8(vceqq_u8(v1, vdupq_n_u8(':')), wt));
+	const uint8x16_t d01 = vpaddq_u8(
+		vandq_u8(vceqq_u8(v0, vdupq_n_u8('.')), wt),
+		vandq_u8(vceqq_u8(v1, vdupq_n_u8('.')), wt));
+#undef V6_HEX
+	const uint8x16_t hc = vpaddq_u8(h01, c01);
+	const uint8x16_t dd = vpaddq_u8(d01, d01);
+	const uint8x16_t all = vpaddq_u8(hc, dd);
+	const uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(all), 0);
+
+	*h = (uint32_t)lo;
+	*c = (uint32_t)(lo >> 32);
+	*d = (uint32_t)vgetq_lane_u64(vreinterpretq_u64_u8(all), 1);
+}
+#elif defined(LN_SIMD_SSE42)
+static ALWAYS_INLINE uint32_t
+v6_mask16(__m128i v, uint32_t *c, uint32_t *d)
+{
+	const __m128i lc = _mm_or_si128(v, _mm_set1_epi8(0x20));
+	const __m128i dg = _mm_sub_epi8(v, _mm_set1_epi8('0'));
+	const __m128i al = _mm_sub_epi8(lc, _mm_set1_epi8('a'));
+	/* unsigned x < n as min(x, n-1) == x */
+	const __m128i hx = _mm_or_si128(
+		_mm_cmpeq_epi8(_mm_min_epu8(dg, _mm_set1_epi8(9)), dg),
+		_mm_cmpeq_epi8(_mm_min_epu8(al, _mm_set1_epi8(5)), al));
+
+	*c = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(':')));
+	*d = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('.')));
+	return (uint32_t)_mm_movemask_epi8(hx);
+}
+
+static ALWAYS_INLINE void
+v6_classify(const char *buf, size_t len, uint32_t *h, uint32_t *c,
+	    uint32_t *d)
+{
+	uint32_t c1 = 0, d1 = 0, h1 = 0;
+
+	*h = v6_mask16(_mm_loadu_si128((const __m128i *)(const void *)buf), c, d);
+	if (len >= 32)
+		h1 = v6_mask16(_mm_loadu_si128(
+			(const __m128i *)(const void *)(buf + 16)), &c1, &d1);
+	*h |= h1 << 16;
+	*c |= c1 << 16;
+	*d |= d1 << 16;
+}
+#endif
+
+#if defined(LN_SIMD_NEON) || defined(LN_SIMD_SSE42)
+static ALWAYS_INLINE int
+ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
+{
+	uint32_t H, C, D, other, CC, span;
+	unsigned eb;
+
+	v6_classify(buf, len, &H, &C, &D);
+	other = ~(H | C | D);
+	if (len < 32)
+		other &= 0xFFFFu;		/* second half not loaded */
+	if (other == 0)
+		return 1;			/* longer than the window */
+	eb = (unsigned)__builtin_ctz(other);
+	span = (1u << eb) - 1;			/* eb <= 31 */
+	H &= span;
+	C &= span;
+	D &= span;
+	if (H & (H >> 1) & (H >> 2) & (H >> 3) & (H >> 4))
+		return 1;			/* block of five digits or more */
+	if (D) {
+		/* Trailing dotted IPv4: the hex blocks end at the last ':'
+		 * before the first '.', and the standard parser reads an
+		 * IPv4 address from the start of that block. */
+		const unsigned fd = (unsigned)__builtin_ctz(D);
+		const uint32_t Cp = C & ((1u << fd) - 1);
+		uint32_t CCp;
+		unsigned begin;
+		size_t v4;
+
+		if (Cp == 0) {
+			*res = -1;		/* a bare IPv4 address */
+			return 0;
+		}
+		CCp = Cp & (Cp >> 1);
+		if ((CCp & (Cp >> 2)) || (CCp & (CCp - 1)))
+			return 1;
+		if (CCp == 0) {
+			/* six blocks and the IPv4 part, or exact scan */
+			if (__builtin_popcount(Cp) > 6)
+				return 1;
+			if (__builtin_popcount(Cp) < 6) {
+				*res = -1;
+				return 0;
+			}
+		} else if (__builtin_popcount(Cp) - 1 >= 6) {
+			return 1;		/* at most five blocks with "::" */
+		}
+		if (!(H & 1) && (Cp & 3) != 3) {
+			*res = -1;
+			return 0;
+		}
+		begin = 32u - (unsigned)__builtin_clz(Cp);
+		if (!((H >> begin) & 1))
+			return 1;		/* "::." ends before the dot */
+		if (parse_ipv4(buf + begin, len - begin, &v4) != 0) {
+			*res = -1;
+			return 0;
+		}
+		*out_len = begin + v4;
+		*res = 0;
+		return 0;
+	}
+	CC = C & (C >> 1);
+	if ((CC & (C >> 2)) || (CC & (CC - 1)))
+		return 1;			/* ":::" or a second "::" */
+	if (__builtin_popcount(C) - __builtin_popcount(CC) + 1 >= 8)
+		return 1;			/* block limits */
+	if (CC == 0) {
+		*res = -1;			/* fewer than eight blocks, no "::" */
+		return 0;
+	}
+	/* First byte: a hex digit or "::". */
+	if (!(H & 1) && (C & 3) != 3) {
+		*res = -1;
+		return 0;
+	}
+	/* No dangling single ':' at the end. */
+	if (eb >= 1 && ((C >> (eb - 1)) & 1)
+	    && !(eb >= 2 && ((C >> (eb - 2)) & 1))) {
+		*res = -1;
+		return 0;
+	}
+	*out_len = eb;
+	*res = 0;
+	return 0;
+}
+#else
+static ALWAYS_INLINE int
+ipv6_fast(const char *buf, size_t len, size_t *out_len, int *res)
+{
+	(void)buf; (void)len; (void)out_len; (void)res;
+	return 1;
+}
+#endif
+
+static __attribute__((noinline)) int
+parse_ipv6(const char *buf, size_t len, size_t *out_len)
+{
+	int res;
+
+	if (len >= 16 && ipv6_fast(buf, len, out_len, &res) == 0)
+		return res;
+	return parse_ipv6_exact(buf, len, out_len);
 }
 
 static inline int
 parse_op_quoted(const char *buf, size_t len, size_t *start,
 				size_t *out_len, size_t *consumed, unsigned mode)
 {
-	/* mode 0: op-quoted, no escape. 1: op-quoted, backslash escape.
-	 * 2: quoted-string, quotes required, no escape. Walker quoted
-	 * strings use only '"' ; a leading "'" is an unquoted word. */
+	/* mode 0: op-quoted, no escape. 2: quoted-string, quotes required.
+	 * op-quoted with escape is vm_op_quoted_esc().
+	 * Walker quoted strings use only '"' ; a leading "'" is an unquoted
+	 * word. */
 	const int require_quote = (mode == 2);
-	const int escape = (mode == 1);
 
 	if (len == 0) return -1;
 	if (require_quote && len < 2) return -1;
@@ -1780,25 +2635,6 @@ parse_op_quoted(const char *buf, size_t len, size_t *start,
 		return 0;
 	}
 
-	if (escape) {
-		size_t i = 1;
-		int odd_bs = 0;
-
-		while (i < len && (buf[i] != '"' || odd_bs)) {
-			if (buf[i] == '\\')
-				odd_bs = !odd_bs;
-			else
-				odd_bs = 0;
-			i++;
-		}
-		if (i >= len || buf[i] != '"')
-			return -1;
-		*start = 1;
-		*out_len = i - 1;
-		*consumed = i + 1;
-		return 0;
-	}
-
 	{
 		size_t off = ln_simd_find_char(buf + 1, len - 1, '"');
 
@@ -1809,6 +2645,161 @@ parse_op_quoted(const char *buf, size_t len, size_t *start,
 		*consumed = off + 2;
 		return 0;
 	}
+}
+
+/* First '"' or '\\' in p[0..n), or n. */
+static inline size_t
+find_quote_or_bs(const char *p, size_t n)
+{
+	size_t i = 0;
+
+#if defined(LN_SIMD_NEON)
+	const uint8x16_t q = vdupq_n_u8('"');
+	const uint8x16_t b = vdupq_n_u8('\\');
+
+	while (i + 16 <= n) {
+		const uint8x16_t v = vld1q_u8((const uint8_t *)p + i);
+		const uint8x16_t m = vorrq_u8(vceqq_u8(v, q), vceqq_u8(v, b));
+		const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+			vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+
+		if (bits != 0)
+			return i + ((size_t)__builtin_ctzll(bits) >> 2);
+		i += 16;
+	}
+#elif defined(LN_SIMD_SSE42)
+	const __m128i q = _mm_set1_epi8('"');
+	const __m128i b = _mm_set1_epi8('\\');
+
+	while (i + 16 <= n) {
+		const __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+		const unsigned m = (unsigned)_mm_movemask_epi8(_mm_or_si128(
+			_mm_cmpeq_epi8(v, q), _mm_cmpeq_epi8(v, b)));
+
+		if (m != 0)
+			return i + (size_t)__builtin_ctz(m);
+		i += 16;
+	}
+#endif
+	while (i < n && p[i] != '"' && p[i] != '\\')
+		i++;
+	return i;
+}
+
+/*
+ * op-quoted-string with escape: the value ends at the first '"' after an
+ * even run of backslashes, and \\ and \" lose their backslash, as in the
+ * standard parser. Without a backslash the value is the input span, found
+ * 16 bytes at a time. From the first backslash on, one scalar pass scans
+ * and unescapes into a stack buffer while the value fits the result's
+ * inline buffer (the store copies it); a longer value is unescaped into
+ * the arena. Stores the field; returns the bytes consumed, or 0 when the
+ * field does not match.
+ */
+static __attribute__((noinline)) size_t
+vm_op_quoted_esc(ln_vm_t *vm, const char *name, const char *p, size_t n)
+{
+	char tmp[LN_FAST_INLINE_SIZE];
+	size_t i, o, end, j;
+	char *d;
+
+	if (n == 0)
+		return 0;
+	if (p[0] != '"') {
+		if (parse_word(p, n, &end) != 0)
+			return 0;
+		vm_add_string_field(vm, name, p, end);
+		return end;
+	}
+	i = 1 + find_quote_or_bs(p + 1, n - 1);
+	if (i >= n)
+		return 0;
+	if (p[i] == '"') {
+		vm_add_string_field(vm, name, p + 1, i - 1);
+		return i + 1;
+	}
+	/* p[i] is the first backslash. */
+	o = i - 1;
+	if (o < sizeof(tmp)) {
+		memcpy(tmp, p + 1, o);
+		while (i < n && o < sizeof(tmp) - 1) {
+			const char c = p[i];
+
+			if (c == '"') {
+				tmp[o] = '\0';
+				vm_add_string_field(vm, name, tmp, strnlen(tmp, o));
+				return i + 1;
+			}
+			if (c == '\\' && i + 1 < n
+			    && (p[i + 1] == '\\' || p[i + 1] == '"')) {
+				tmp[o++] = p[i + 1];
+				i += 2;
+			} else {
+				tmp[o++] = c;
+				i++;
+			}
+		}
+		if (i >= n)
+			return 0;
+	}
+	/* Longer value: find the end from i, which is on a token boundary,
+	 * then unescape the whole value into the arena. */
+	for (;;) {
+		size_t k;
+
+		i += find_quote_or_bs(p + i, n - i);
+		if (i >= n)
+			return 0;
+		if (p[i] == '"')
+			break;
+		for (k = i; k < n && p[k] == '\\'; k++)
+			;
+		i = (((k - i) & 1) && k < n && p[k] == '"') ? k + 1 : k;
+	}
+	end = i;
+	d = (char *)ln_arena_alloc(vm->arena, end);
+	if (d == NULL)
+		return 0;
+	/* Copy the runs between backslashes whole. */
+	for (j = 1, o = 0; j < end; ) {
+		const char *bs = memchr(p + j, '\\', end - j);
+		const size_t sl = bs != NULL ? (size_t)(bs - (p + j)) : end - j;
+
+		memcpy(d + o, p + j, sl);
+		o += sl;
+		j += sl;
+		if (j >= end)
+			break;
+		if (p[j + 1] == '\\' || p[j + 1] == '"')
+			j++;
+		d[o++] = p[j++];
+	}
+	d[o] = '\0';
+	vm_add_string_field(vm, name, d, strnlen(d, o));
+	return end + 1;
+}
+
+/*
+ * name-value-list: length of an unquoted value. As in the walker, the value
+ * ends at the first separator (sep, or whitespace when sep is 0) that is not
+ * escaped by an odd number of backslashes. The backslashes stay in the value.
+ */
+static size_t
+nv_unquoted_len(const char *const s, const size_t len, const char sep)
+{
+	size_t i;
+	int odd_bs = 0;
+
+	if (sep) {
+		const char *const hit = cef_find_unescaped(s, s, s + len, sep);
+		return (hit != NULL) ? (size_t)(hit - s) : len;
+	}
+	for (i = 0; i < len; i++) {
+		if (!odd_bs && isspace((unsigned char)s[i]))
+			break;
+		odd_bs = (s[i] == '\\') ? !odd_bs : 0;
+	}
+	return i;
 }
 
 static inline int
@@ -1888,6 +2879,44 @@ parse_json(const char *buf, size_t len, size_t *out_len)
  * the JSON serializer in turbo_json_impl.c share one ceiling. */
 #define LN_JSON_KEYBUF     512          /* dotted-path scratch (stack) */
 
+/*
+ * The pruned copy is the input with some ranges cut out. Kept text is not
+ * copied byte by byte: out[0..o) is final, and s[mark..) is kept text not
+ * copied yet. A cut flushes s[mark..from) and moves mark past the range.
+ * vout(p) is where input position p (p >= mark) lands in the output, which
+ * lets a cut also take back text already flushed, as when a container turns
+ * out to be empty after its members were cut.
+ */
+struct prune_st {
+	char *out;		/* allocated at the first cut */
+	size_t o;
+	size_t mark;
+	ln_vm_t *vm;
+	size_t cap;
+	int oom;
+};
+
+static inline size_t
+prune_vout(const struct prune_st *st, size_t p)
+{
+	return st->o + (p - st->mark);
+}
+
+/* Drop output from virtual offset vo on, and input up to position to. */
+static void
+prune_cut(const char *s, struct prune_st *st, size_t vo, size_t to)
+{
+	if (st->out == NULL && !st->oom) {
+		st->out = (char *)ln_arena_alloc(st->vm->arena, st->cap);
+		if (st->out == NULL)
+			st->oom = 1;
+	}
+	if (vo > st->o && st->out != NULL)
+		memcpy(st->out + st->o, s + st->mark, vo - st->o);
+	st->o = vo;
+	st->mark = to;
+}
+
 /* Maximum object/array nesting accepted in a JSON field value. Matches json-c's
  * JSON_TOKENER_DEFAULT_DEPTH so a %field:json% value is accepted or rejected at
  * the same nesting as the standard parser. */
@@ -1905,6 +2934,14 @@ typedef struct {
 	bool          validate_only;/* when set, the parser only checks that the JSON
 	                             * is well-formed and measures its byte span; it
 	                             * stores no fields */
+	const struct ln_rw_tab *map; /* NULL: store every key under its own name */
+	uint32_t      first_field;  /* n_fields when this inlined object started */
+	bool          supersedes;   /* last json_rewrite_slot appended over an
+	                             * earlier parser's field */
+	struct prune_st *prune;     /* validate-only: also cut empty values
+	                             * (json skipempty) */
+	bool          empty;        /* the value just parsed is empty for
+	                             * skipempty */
 } ln_json_ctx_t;
 
 /*
@@ -1919,96 +2956,55 @@ json_skip_ws(ln_json_ctx_t *c)
 }
 
 /*
- * Validate that every backslash escape in a JSON string body is well-formed:
- * one of \" \\ \/ \b \f \n \r \t, or \u followed by four hex digits. Returns 0
- * if all escapes are valid, -1 otherwise. The caller skips this pass for bodies
- * with no backslash.
- */
-static int
-json_validate_escapes(const char *s, size_t n)
-{
-	size_t i = 0;
-
-	while (i < n) {
-		if (s[i] != '\\') { i++; continue; }
-		if (n - i < 2) return -1;           /* trailing backslash */
-		switch (s[i + 1]) {
-		case '"': case '\'': case '\\': case '/': case 'b':
-		case 'f': case 'n': case 'r': case 't':
-			i += 2;
-			break;
-		case 'u': {
-			size_t k;
-			if (n - i < 6) return -1;       /* need \uXXXX */
-			for (k = 2; k < 6; k++) {
-				char h = s[i + k];
-				if (!((h >= '0' && h <= '9') ||
-				      (h >= 'a' && h <= 'f') ||
-				      (h >= 'A' && h <= 'F')))
-					return -1;
-			}
-			i += 6;
-			break;
-		}
-		default:
-			return -1;                      /* unknown escape */
-		}
-	}
-	return 0;
-}
-
-/*
- * Stage-1 SIMD scan of a JSON string body starting just AFTER the opening
- * quote. Uses ln_simd_find_char() to leap to the next '"' and corrects for
- * backslash escapes scalarly (escapes are rare in typical log JSON, so the SIMD
- * leap dominates). On return str/slen describe the raw (still-escaped) body
- * and ctx->pos points just past the closing quote. Returns -1 if unterminated
- * or if the body contains a malformed escape.
+ * Scan a JSON string body starting just AFTER the opening quote. One SIMD
+ * search stops on the quote or on a backslash; an escape is checked where it
+ * stands (one of \" \' \\ \/ \b \f \n \r \t, or \u and four hex digits) and
+ * skipped, so an escaped quote never ends the body. On return str/slen
+ * describe the raw (still-escaped) body and ctx->pos points just past the
+ * closing quote. Returns -1 if unterminated or if an escape is malformed: a
+ * captured JSON value is emitted verbatim and must stay valid.
  */
 static int
 json_scan_string(ln_json_ctx_t *c, const char **str, size_t *slen, char quote)
 {
-	size_t start = c->pos;          /* first byte of body */
-	size_t p = c->pos;
+	const char *const b = c->buf;
+	const size_t start = c->pos;	/* first byte of body */
+	size_t p = start;
 
 	for (;;) {
-		size_t rem = c->len - p;
-		size_t off;
-		size_t bs = 0;
-		size_t q;
-		/* Length-gated SIMD: typical log JSON is structurally dense (short
-		 * string bodies, structural bytes a few bytes apart) so a 16-wide
-		 * vector scan loses its per-chunk setup cost against a tight scalar
-		 * loop on short bodies. We only pay for SIMD once a long body
-		 * (>= 2 vector widths) is plausible: that captures the long values
-		 * (URLs, long identifiers) where the leap actually pays off. Net:
-		 * scalar-or-better on dense JSON, SIMD win on long values, zero
-		 * regression elsewhere. */
-		if (rem >= 2 * LN_SIMD_WIDTH) {
-			off = ln_simd_find_char(c->buf + p, rem, quote);
-		} else {
-			off = 0;
-			while (off < rem && c->buf[p + off] != quote) off++;
-		}
-		if (off >= rem) return -1;  /* no closing quote */
-		p += off;
-		/* count preceding backslashes to know if this quote is escaped */
-		q = p;
-		while (q > start && c->buf[q - 1] == '\\') { bs++; q--; }
-		if ((bs & 1) == 0) {        /* even => real closing quote */
-			*str = c->buf + start;
-			*slen = p - start;
-			c->pos = p + 1;         /* consume closing quote */
-			/* A captured JSON value is emitted verbatim, so any escape it
-			 * contains must be well-formed for the output to stay valid. */
-			if (memchr(*str, '\\', *slen) &&
-			    json_validate_escapes(*str, *slen) != 0)
+		p += str_find2(b + p, c->len - p, quote, '\\');
+		if (p >= c->len)
+			return -1;		/* no closing quote */
+		if (b[p] == quote)
+			break;
+		if (c->len - p < 2)
+			return -1;		/* trailing backslash */
+		switch (b[p + 1]) {
+		case '"': case '\'': case '\\': case '/': case 'b':
+		case 'f': case 'n': case 'r': case 't':
+			p += 2;
+			break;
+		case 'u': {
+			size_t k;
+
+			if (c->len - p < 6)
 				return -1;
-			return 0;
+			for (k = 2; k < 6; k++)
+				if (!((b[p + k] >= '0' && b[p + k] <= '9')
+				      || ((b[p + k] | 0x20) >= 'a'
+					  && (b[p + k] | 0x20) <= 'f')))
+					return -1;
+			p += 6;
+			break;
 		}
-		p++;                        /* escaped quote, keep scanning */
-		if (p >= c->len) return -1;
+		default:
+			return -1;		/* unknown escape */
+		}
 	}
+	*str = b + start;
+	*slen = p - start;
+	c->pos = p + 1;			/* consume closing quote */
+	return 0;
 }
 
 /*
@@ -2093,6 +3089,247 @@ json_unescape_arena(ln_vm_t *vm, const char *s, size_t n, size_t *out_len)
 	return dst;
 }
 
+/*
+ * Resolve the name this leaf is stored under.
+ * Returns 1 and fills key/klen when the leaf is kept, 0 when a rewrite
+ * table drops it (this does not consume a field slot), -1 on arena failure.
+ * With no table the name is the dotted path, as before.
+ */
+static int
+json_take_key(ln_json_ctx_t *c, const char **key, uint16_t *klen, unsigned *xf)
+{
+	const char *src;
+	size_t slen;
+
+	*xf = 0;
+	if (c->map != NULL) {
+		const struct ln_rw_ent *e = ln_rw_lookup(c->map, c->key, c->key_len);
+
+		if (e == NULL)
+			return 0;
+		src = e->dst;
+		slen = e->dlen;
+		*xf = e->xf;
+	} else {
+		src = c->key;
+		slen = c->key_len;
+	}
+	/* A rewrite replaces an existing name in place, so a full result
+	 * can still take the update. The no-map path keeps the old cap. */
+	if (c->map == NULL) {
+		if (c->full)
+			return 0;
+		if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
+			c->full = true;
+			c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+			return 0;
+		}
+	}
+	if (slen > UINT16_MAX)
+		return 0;
+	*key = ln_arena_strndup(c->vm->arena, src, slen);
+	if (*key == NULL)
+		return -1;
+	*klen = (uint16_t)slen;
+	return 1;
+}
+
+/* The rule matched: a value marked LN_FFIELD_SUPERSEDES replaces the
+ * latest earlier field of the same name, as the walker's
+ * json_object_object_add() would have. The earlier field is removed, not
+ * just unnamed: callers walk the fields by index (mmnormalize builds $! that
+ * way) and would see an unnamed entry. The VM is done here, so no fork
+ * snapshot refers to field indices any more. */
+static void
+vm_resolve_supersedes(ln_fast_result_t *r)
+{
+	int k, j;
+
+	for (k = 0; k < (int)r->n_fields; k++) {
+		ln_fast_field_t *f = &r->fields[k];
+
+		if (!(f->flags & LN_FFIELD_SUPERSEDES))
+			continue;
+		f->flags &= (uint8_t)~LN_FFIELD_SUPERSEDES;
+		for (j = k - 1; j >= 0; j--) {
+			const ln_fast_field_t *old = &r->fields[j];
+
+			if (old->name == NULL || old->name_len != f->name_len
+			    || memcmp(old->name, f->name, f->name_len) != 0)
+				continue;
+			memmove(&r->fields[j], &r->fields[j + 1],
+				(size_t)(r->n_fields - j - 1) * sizeof(r->fields[0]));
+			r->n_fields--;
+			k--;	/* the superseding field moved down by one */
+			break;
+		}
+	}
+	r->flags &= (uint8_t)~LN_FRESULT_SUPERSEDE;
+}
+
+/*
+ * A rule that binds a name twice keeps the last binding, as the walker does.
+ * OP_BIND stamps the fields each binding of such a name stores, and
+ * OP_KEEP_LAST, before the rule's OP_MATCH (or the type body's OP_RET),
+ * drops the fields of every binding of the name but the last. A field
+ * belongs to the name when it is the name or nested under it ("a" for
+ * "%a:word%", "a.v" for "%a:@t%"), after `prefix` bytes of context.
+ */
+static inline bool
+vm_field_of(const ln_fast_field_t *f, const char *name, uint16_t nl, uint16_t prefix)
+{
+	const uint32_t end = (uint32_t)prefix + nl;
+
+	return f->name_len >= end && f->name[prefix] == name[0]
+	    && (f->name_len == end || f->name[end] == '.')
+	    && memcmp(f->name + prefix, name, nl) == 0;
+}
+
+static NOINLINE COLD_FUNC void
+vm_keep_last(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	const char *name;
+	uint32_t from = 0, last_bind = 0;
+	uint16_t prefix = 0;
+	const uint16_t nl = inst->aux;
+	int k, seen = 0;
+
+	if (r == NULL || nl == 0)
+		return;
+	name = turbo_iname(vm, inst, inst->data.str);
+	if (inst->flags & LN_INSTR_F_IN_BODY) {
+		/* the body's own fields, named under the context it runs in */
+		if (vm->call_sp > 0)
+			from = vm->call_nfields[vm->call_sp - 1];
+		if (vm->field_ctx_sp > 0) {
+			const ln_field_ctx_t *const c = &vm->field_ctx[vm->field_ctx_sp - 1];
+			if (c->name_len != 0)
+				prefix = (uint16_t)(c->name_len + 1);
+		}
+	}
+	/* From the end: the first field of the name found belongs to the last
+	 * binding; a field of the name from another binding is dropped. */
+	if (inst->flags & LN_INSTR_F_EXACT) {
+		const uint32_t end = (uint32_t)prefix + nl;
+
+		for (k = (int)r->n_fields - 1; k >= (int)from; k--) {
+			ln_fast_field_t *const f = &r->fields[k];
+
+			if (f->name_len != end || f->bind <= vm->bind_line0
+			    || memcmp(f->name + prefix, name, nl) != 0)
+				continue;
+			if (!seen) {
+				seen = 1;
+				last_bind = f->bind;
+			} else if (f->bind != last_bind) {
+				f->flags |= LN_FFIELD_DROPPED;
+				vm->keep_dropped = 1;
+			}
+		}
+	} else for (k = (int)r->n_fields - 1; k >= (int)from; k--) {
+		ln_fast_field_t *const f = &r->fields[k];
+
+		if (f->bind <= vm->bind_line0 || !vm_field_of(f, name, nl, prefix))
+			continue;
+		if (!seen) {
+			seen = 1;
+			last_bind = f->bind;
+		} else if (f->bind != last_bind) {
+			f->flags |= LN_FFIELD_DROPPED;
+			vm->keep_dropped = 1;
+		}
+	}
+	if ((inst->flags & LN_INSTR_F_COMPACT) && vm->keep_dropped) {
+		uint32_t w = from, i;
+
+		vm->keep_dropped = 0;
+		for (i = from; i < r->n_fields; i++) {
+			if (r->fields[i].flags & LN_FFIELD_DROPPED)
+				continue;
+			if (w != i)
+				r->fields[w] = r->fields[i];
+			w++;
+		}
+		r->n_fields = (uint8_t)w;
+	}
+}
+
+/* OP_BIND. Without flags a binding starts; with LN_INSTR_F_BIND_END it
+ * ended: stamp what it stored. A backtrack never resumes between the two
+ * without running the start again, so the start is current. With
+ * LN_INSTR_F_BODY_START a type body starts and its OP_KEEP_LAST will
+ * look at the fields stored from here on. */
+static NOINLINE COLD_FUNC void
+vm_bind(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	ln_fast_result_t *const r = vm->result;
+	uint32_t k;
+
+	if (r == NULL)
+		return;
+	if (inst->flags & LN_INSTR_F_BODY_START) {
+		if (vm->call_sp > 0)
+			vm->call_nfields[vm->call_sp - 1] = r->n_fields;
+		return;
+	}
+	if (!(inst->flags & LN_INSTR_F_BIND_END)) {
+		vm->bind_start[vm->call_sp] = r->n_fields;
+		return;
+	}
+	if (++vm->bind_seq == 0)
+		vm->bind_seq = 1;
+	for (k = vm->bind_start[vm->call_sp]; k < r->n_fields; k++)
+		r->fields[k].bind = vm->bind_seq;
+}
+
+/* Last write wins, matching json_object_object_add on the walker.
+ * Called only when a rewrite table is active. The no-map path appends
+ * and does not scan. A slot this object stored is reused. A name an earlier
+ * parser of the rule stored gets a new slot marked LN_FFIELD_SUPERSEDES
+ * instead (see json_rewrite_mark): overwriting the earlier field in place
+ * would survive a backtrack, which only rolls n_fields back. */
+static ln_fast_field_t *
+json_rewrite_slot(ln_json_ctx_t *c, const char *name, uint16_t nlen)
+{
+	ln_fast_result_t *r = c->vm->result;
+	int i;
+
+	c->supersedes = false;
+	for (i = (int)r->n_fields - 1; i >= 0; i--) {
+		ln_fast_field_t *f = &r->fields[i];
+
+		if (f->name_len != nlen || f->name == NULL)
+			continue;
+		if (memcmp(f->name, name, nlen) != 0)
+			continue;
+		if ((uint32_t)i >= c->first_field) {
+			/* a store resets the flags: keep the mark of a slot that
+			 * already supersedes an earlier parser's field */
+			c->supersedes = (f->flags & LN_FFIELD_SUPERSEDES) != 0;
+			return f;
+		}
+		c->supersedes = true;
+		break;
+	}
+	if (r->n_fields >= LN_FAST_MAX_FIELDS) {
+		c->full = true;
+		r->flags |= LN_FRESULT_TRUNCATED;
+		return NULL;
+	}
+	return &r->fields[r->n_fields++];
+}
+
+/* Call after the value is stored in the slot json_rewrite_slot returned. */
+static void
+json_rewrite_mark(ln_json_ctx_t *c, ln_fast_field_t *f)
+{
+	if (!c->supersedes)
+		return;
+	f->flags |= LN_FFIELD_SUPERSEDES;
+	c->vm->result->flags |= LN_FRESULT_SUPERSEDE;
+}
+
 /* Emit a leaf into the flat store. key[]/key_len is the dotted path. */
 static void
 json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
@@ -2100,17 +3337,41 @@ json_emit_string(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 	size_t vlen;
 	const char *key;
 	const char *val;
+	uint16_t klen;
+	unsigned xf;
+	int took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &xf);
+	if (took <= 0) return;
+	if (xf == 0 && raw_len < LN_FAST_INLINE_SIZE
+	    && memchr(raw, '\\', raw_len) == NULL) {
+		/* The store copies a short value into the field, so the input
+		 * span needs no arena copy first. A longer value keeps one: the
+		 * field points at it, and the buffer may not outlive the call
+		 * (XML is parsed from a rendered string). */
+		val = raw;
+		vlen = raw_len;
+	} else {
+		val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
+		if (!val) return;
+		if (xf == LN_XF_LOWER)
+			vm_ascii_lower((char *)val, vlen);	/* val is an arena copy */
+		else if (xf != 0
+			 && (val = vm_xf_value(c->vm, xf, val, vlen, &vlen)) == NULL)
+			return;
+	}
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		ln_fast_store_string(f, key, klen, val, (uint32_t)vlen);
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	val = json_unescape_arena(c->vm, raw, raw_len, &vlen);
-	if (!key || !val) return;
-	if (ln_fast_add_string_static(c->vm->result, key, (uint16_t)c->key_len,
+	if (ln_fast_add_string_static(c->vm->result, key, klen,
 				      val, (uint32_t)vlen) == 0)
 		c->n_emitted++;
 }
@@ -2129,18 +3390,29 @@ json_emit_rawjson(ln_json_ctx_t *c, const char *raw, size_t raw_len)
 {
 	const char *key;
 	const char *val;
+	uint16_t klen;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return 0;
-	if (c->full || c->vm->result == NULL) return 0;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return 0;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
+	if (took == 0) return 0;          /* unmapped, or the field cap */
+	if (took < 0) return -1;
+	val = ln_arena_strndup(c->vm->arena, raw, raw_len);
+	if (!val) return -1;   /* arena exhausted: caller flattens instead */
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return -1;
+		ln_fast_store_string(f, key, klen, val, (uint32_t)raw_len);
+		f->flags |= LN_FFIELD_RAW_JSON;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return 0;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	val = ln_arena_strndup(c->vm->arena, raw, raw_len);
-	if (!key || !val) return -1;   /* arena exhausted: caller flattens instead */
-	if (ln_fast_add_rawjson_static(c->vm->result, key, (uint16_t)c->key_len,
+	if (ln_fast_add_rawjson_static(c->vm->result, key, klen,
 				       val, (uint32_t)raw_len) != 0)
 		return -1;
 	c->n_emitted++;
@@ -2151,16 +3423,29 @@ static void
 json_emit_int(ln_json_ctx_t *c, int64_t v)
 {
 	const char *key;
+	uint16_t klen;
+	unsigned xf;
+	int took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_INT;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.i = v;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_int_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_int_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2168,16 +3453,29 @@ static void
 json_emit_double(ln_json_ctx_t *c, double v)
 {
 	const char *key;
+	uint16_t klen;
+	unsigned xf;
+	int took;
+
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_DOUBLE;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.d = v;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_double_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_double_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2223,17 +3521,29 @@ static void
 json_emit_bool(ln_json_ctx_t *c, bool v)
 {
 	const char *key;
+	uint16_t klen;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_BOOL;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.b = v ? 1 : 0;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_bool_static(c->vm->result, key, (uint16_t)c->key_len, v) == 0)
+	if (ln_fast_add_bool_static(c->vm->result, key, klen, v) == 0)
 		c->n_emitted++;
 }
 
@@ -2243,17 +3553,29 @@ static void
 json_emit_null(ln_json_ctx_t *c)
 {
 	const char *key;
+	uint16_t klen;
+	unsigned xf;
+	int took;
 
 	if (c->validate_only) return;
-	if (c->full || c->vm->result == NULL) return;
-	if (c->vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
-		c->full = true;
-		c->vm->result->flags |= LN_FRESULT_TRUNCATED;
+	if (c->vm->result == NULL) return;
+	took = json_take_key(c, &key, &klen, &xf);
+	(void)xf;
+	if (took <= 0) return;
+	if (c->map != NULL) {
+		ln_fast_field_t *f = json_rewrite_slot(c, key, klen);
+
+		if (f == NULL) return;
+		f->name = key;
+		f->name_len = klen;
+		f->type = LN_FTYPE_NULL;
+		f->flags = LN_FFIELD_STATIC_NAME | ln_ffield_detect_nested(key, klen);
+		f->v.i = 0;
+		json_rewrite_mark(c, f);
+		c->n_emitted++;
 		return;
 	}
-	key = ln_arena_strndup(c->vm->arena, c->key, c->key_len);
-	if (!key) return;
-	if (ln_fast_add_null_static(c->vm->result, key, (uint16_t)c->key_len) == 0)
+	if (ln_fast_add_null_static(c->vm->result, key, klen) == 0)
 		c->n_emitted++;
 }
 
@@ -2324,10 +3646,14 @@ static int
 json_parse_object(ln_json_ctx_t *c, int depth)
 {
 	size_t saved_len = c->key_len;
+	struct prune_st *const pr = c->prune;
+	size_t vkept = 0;
+	int kept = 0;
 
 	json_skip_ws(c);
 	if (c->pos < c->len && c->buf[c->pos] == '}') {
 		c->pos++;
+		c->empty = true;
 		/* The walker stores an empty object as {}. skipempty is the only
 		 * way to drop it, and this path is not skipempty. A nested empty
 		 * array already emits its span (including []); objects did not. */
@@ -2336,11 +3662,18 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 		return 0;
 	}
 
+	/* skipempty: output offset just after the last kept member, or just
+	 * after the brace while none is kept. */
+	if (pr != NULL)
+		vkept = prune_vout(pr, c->pos);
 	for (;;) {
 		const char *kstr; size_t klen;
+		size_t vms = 0;
 
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
+		if (pr != NULL)
+			vms = prune_vout(pr, c->pos);
 		/* libfastjson accepts single-quoted keys; the walker uses that
 		 * tokener, so turbo must too or a following literal never sees
 		 * the remainder. */
@@ -2353,16 +3686,30 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 		 * overflow rather than silently dropping the segment, which would
 		 * mislabel this leaf under the parent/root key = silent corruption. */
 		c->key_len = saved_len;
-		if (klen >= LN_JSON_KEYBUF || saved_len + 1 + klen >= LN_JSON_KEYBUF) {
+		if (c->validate_only) {
+			/* The dotted key is unused: an over-long path is not a
+			 * reason to reject otherwise-valid JSON. */
+		} else if (klen >= LN_JSON_KEYBUF || saved_len + 1 + klen >= LN_JSON_KEYBUF) {
 			/* klen is input-derived: reject it alone first so the sum below
-			 * cannot wrap past the bound. In validate-only mode the dotted key
-			 * is unused, so an over-long path is not a reason to reject
-			 * otherwise-valid JSON; the key is simply not built. */
-			if (!c->validate_only) return -1;
+			 * cannot wrap past the bound. */
+			return -1;
 		} else {
+			const char *key = kstr;
+			size_t kn = klen;
+
+			/* the walker keys a member by its decoded name (libfastjson
+			 * unescapes it), so decode here too: one name for the dotted
+			 * path and for the rewrite lookup on both engines. Decoding
+			 * never grows the key, so the bound above still holds. */
+			if (memchr(kstr, '\\', klen) != NULL) {
+				key = json_unescape_arena(c->vm, kstr, klen, &kn);
+				if (key == NULL) return -1;
+				/* libfastjson keeps keys as C strings: a \u0000 ends it */
+				kn = strnlen(key, kn);
+			}
 			if (saved_len > 0) c->key[c->key_len++] = '.';
-			memcpy(c->key + c->key_len, kstr, klen);
-			c->key_len += klen;
+			memcpy(c->key + c->key_len, key, kn);
+			c->key_len += kn;
 		}
 
 		json_skip_ws(c);
@@ -2373,10 +3720,28 @@ json_parse_object(ln_json_ctx_t *c, int depth)
 
 		c->key_len = saved_len;                     /* pop member key */
 
+		if (pr != NULL && !c->empty) {
+			kept = 1;
+			vkept = prune_vout(pr, c->pos);
+		}
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
-		if (c->buf[c->pos] == ',') { c->pos++; continue; }
-		if (c->buf[c->pos] == '}') { c->pos++; return 0; }
+		if (c->buf[c->pos] == ',') {
+			c->pos++;
+			/* An empty member goes with the comma after it. */
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vms, c->pos);
+			continue;
+		}
+		if (c->buf[c->pos] == '}') {
+			/* An empty last member goes with the comma before it,
+			 * back to the end of the last kept member. */
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vkept, c->pos);
+			c->pos++;
+			c->empty = !kept;
+			return 0;
+		}
 		return -1;
 	}
 }
@@ -2390,26 +3755,38 @@ static int
 json_parse_array(ln_json_ctx_t *c, int depth)
 {
 	size_t saved_len = c->key_len;
+	struct prune_st *const pr = c->prune;
+	size_t vkept = 0;
+	int kept = 0;
 	int idx = 0;
 
 	json_skip_ws(c);
-	if (c->pos < c->len && c->buf[c->pos] == ']') { c->pos++; return 0; }
+	if (c->pos < c->len && c->buf[c->pos] == ']') {
+		c->pos++;
+		c->empty = true;
+		return 0;
+	}
 
+	if (pr != NULL)
+		vkept = prune_vout(pr, c->pos);
 	for (;;) {
-		char ib[24];
-		int n;
+		size_t vms = 0;
 
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
+		if (pr != NULL)
+			vms = prune_vout(pr, c->pos);
 
 		/* index-suffix key for scalar elements; fail (backtrack the line)
-		 * on overflow rather than silently mislabelling the element. */
+		 * on overflow rather than silently mislabelling the element.
+		 * validate-only leaves the dotted key unused. */
 		c->key_len = saved_len;
-		n = snprintf(ib, sizeof(ib), ".%d", idx);
-		if (n <= 0 || saved_len + (size_t)n >= LN_JSON_KEYBUF) {
-			/* validate-only: dotted key unused, over-long path is not fatal */
-			if (!c->validate_only) return -1;
-		} else {
+		if (!c->validate_only) {
+			char ib[24];
+			const int n = snprintf(ib, sizeof(ib), ".%d", idx);
+
+			if (n <= 0 || saved_len + (size_t)n >= LN_JSON_KEYBUF)
+				return -1;
 			memcpy(c->key + c->key_len, ib, (size_t)n);
 			c->key_len += (size_t)n;
 		}
@@ -2417,10 +3794,26 @@ json_parse_array(ln_json_ctx_t *c, int depth)
 		if (json_parse_value(c, depth + 1) != 0) return -1;
 		c->key_len = saved_len;
 
+		if (pr != NULL && !c->empty) {
+			kept = 1;
+			vkept = prune_vout(pr, c->pos);
+		}
 		json_skip_ws(c);
 		if (c->pos >= c->len) return -1;
-		if (c->buf[c->pos] == ',') { c->pos++; idx++; continue; }
-		if (c->buf[c->pos] == ']') { c->pos++; return 0; }
+		if (c->buf[c->pos] == ',') {
+			c->pos++;
+			idx++;
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vms, c->pos);
+			continue;
+		}
+		if (c->buf[c->pos] == ']') {
+			if (pr != NULL && c->empty)
+				prune_cut(c->buf, pr, vkept, c->pos);
+			c->pos++;
+			c->empty = !kept;
+			return 0;
+		}
 		return -1;
 	}
 }
@@ -2471,6 +3864,7 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		c->pos++;
 		if (json_scan_string(c, &s, &sl, quote) != 0) return -1;
 		json_emit_string(c, s, sl);
+		c->empty = sl == 0;
 		return 0;
 	}
 	case 't':
@@ -2480,7 +3874,8 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 1] | 32) == 'r'
 		    && (c->buf[c->pos + 2] | 32) == 'u'
 		    && (c->buf[c->pos + 3] | 32) == 'e') {
-			json_emit_bool(c, true); c->pos += 4; return 0;
+			json_emit_bool(c, true); c->empty = false;
+			c->pos += 4; return 0;
 		}
 		return -1;
 	case 'f':
@@ -2490,7 +3885,8 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 2] | 32) == 'l'
 		    && (c->buf[c->pos + 3] | 32) == 's'
 		    && (c->buf[c->pos + 4] | 32) == 'e') {
-			json_emit_bool(c, false); c->pos += 5; return 0;
+			json_emit_bool(c, false); c->empty = false;
+			c->pos += 5; return 0;
 		}
 		return -1;
 	case 'n':
@@ -2500,12 +3896,62 @@ json_parse_value(ln_json_ctx_t *c, int depth)
 		    && (c->buf[c->pos + 2] | 32) == 'l'
 		    && (c->buf[c->pos + 3] | 32) == 'l') {
 			json_emit_null(c);
+			/* null is a NULL object in the standard parser, which
+			 * skipempty drops like an empty string. */
+			c->empty = true;
 			c->pos += 4; return 0;
 		}
 		return -1;
 	default:
+		c->empty = false;
 		return json_parse_number(c);     /* number or invalid */
 	}
+}
+
+/*
+ * json skipempty: validate the value at c->pos and, in the same walk, cut
+ * its nulls and empty strings, arrays and objects, as the standard parser's
+ * jsonPruneEmpty() does. A container whose members all go away goes away
+ * too. Returns -1 on malformed input, 1 when the whole value is empty, 0
+ * with out/olen set: the input span itself when nothing was cut, else a
+ * NUL-terminated arena copy. c->pos ends just after the value.
+ */
+static int
+json_validate_prune(ln_json_ctx_t *c, const char **out, size_t *olen)
+{
+	struct prune_st st;
+	size_t start, end;
+	int r;
+
+	json_skip_ws(c);
+	start = c->pos;
+	st.out = NULL;
+	st.o = 0;
+	st.mark = start;
+	st.vm = c->vm;
+	st.cap = c->len - start + 1;
+	st.oom = 0;
+	c->prune = &st;
+	c->validate_only = true;
+	r = json_parse_value(c, 0);
+	c->prune = NULL;
+	if (r != 0 || st.oom)
+		return -1;
+	if (c->empty)
+		return 1;
+	end = c->pos;
+	if (st.out == NULL) {
+		*out = c->buf + start;
+		*olen = end - start;
+		return 0;
+	}
+	prune_cut(c->buf, &st, prune_vout(&st, end), end);
+	if (st.oom)
+		return -1;
+	st.out[st.o] = '\0';
+	*out = st.out;
+	*olen = st.o;
+	return 0;
 }
 
 /*
@@ -2523,9 +3969,20 @@ json_parse_value(ln_json_ctx_t *c, int depth)
  * Malformed JSON fails the rule. Returns 0 on success, -1 on parse error.
  * *out_consumed is the byte span of the JSON value.
  */
+static const struct ln_rw_tab *
+vm_rewrite_tab(const ln_vm_t *vm, const ln_instr_t *inst)
+{
+	if (inst->aux == 0 || vm->prog == NULL || vm->prog->rw_tabs == NULL)
+		return NULL;
+	if (inst->aux > vm->prog->n_rw_tabs)
+		return NULL;
+	return &vm->prog->rw_tabs[inst->aux - 1];
+}
+
 static int
 vm_json_flatten(ln_vm_t *vm, const char *field_name,
-		const char *buf, size_t len, size_t *out_consumed)
+		const char *buf, size_t len, size_t *out_consumed,
+		const struct ln_rw_tab *map, int skipempty)
 {
 	ln_json_ctx_t c;
 	uint16_t fn_len;
@@ -2562,19 +4019,75 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		return 0;
 	}
 
+	/* The standard parser merges only an object into the parent. Without
+	 * a rewrite table any other value is stored under the name ".", like
+	 * a named field; with one it maps nothing. */
+	if (inlined && buf[start] != '{' && map == NULL)
+		inlined = 0;
+
+	if (inlined && skipempty) {
+		/* Validate and measure the original, then flatten the pruned
+		 * copy. An all-empty value is stored as "." null, as the
+		 * standard parser does, or maps nothing under a rewrite table. */
+		const char *pr;
+		size_t plen;
+		const int r = json_validate_prune(&c, &pr, &plen);
+
+		if (r < 0)
+			return -1;
+		json_skip_ws(&c);
+		*out_consumed = c.pos;
+		if (r == 1) {
+			if (vm->result == NULL || map != NULL)
+				return 0;
+			if (vm->result->n_fields >= LN_FAST_MAX_FIELDS) {
+				vm->result->flags |= LN_FRESULT_TRUNCATED;
+				return 0;
+			}
+			name = vm_build_field_name(vm, field_name, &fn_len);
+			if (name != NULL && fn_len != 0) {
+				name = ln_arena_strndup(vm->arena, name, fn_len);
+				if (name != NULL)
+					ln_fast_set_null_static(vm->result,
+						vm_field_floor(vm), name, fn_len);
+			}
+			return 0;
+		}
+		memset(&c, 0, sizeof(c));
+		c.vm = vm;
+		c.buf = pr;
+		c.len = plen;
+		c.map = map;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
+		return json_parse_value(&c, 0);
+	}
+
 	if (inlined) {
 		/* v1 "." : emit dotted leaves at the current context (root here). */
 		c.validate_only = false;
+		c.map = map;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
 		if (json_parse_value(&c, 0) != 0) return -1;
 		json_skip_ws(&c);
 		*out_consumed = c.pos;
 		return 0;
 	}
 
-	/* Named %field:json%: validate, then store as one RAW JSON field. */
-	c.validate_only = true;
-	if (json_parse_value(&c, 0) != 0) return -1;
-	vlen = c.pos - start;
+	/* Named %field:json%: validate, then store as one RAW JSON field.
+	 * skipempty prunes in the same walk. */
+	if (skipempty) {
+		const int r = json_validate_prune(&c, &val, &vlen);
+
+		if (r < 0)
+			return -1;
+		if (r == 1)
+			val = NULL;
+	} else {
+		c.validate_only = true;
+		if (json_parse_value(&c, 0) != 0) return -1;
+		val = buf + start;
+		vlen = c.pos - start;
+	}
 	json_skip_ws(&c);
 	*out_consumed = c.pos;
 
@@ -2588,10 +4101,18 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 	if (name == NULL || fn_len == 0) return 0;
 
 	name = ln_arena_strndup(vm->arena, name, fn_len);
+	if (name == NULL) return 0;
+	/* All empty: the standard parser stores null. */
+	if (val == NULL) {
+		ln_fast_set_null_static(vm->result, vm_field_floor(vm),
+					name, fn_len);
+		return 0;
+	}
 	/* libfastjson accepts single-quoted keys/strings. Store those via a
 	 * json-c dump so the output is RFC JSON, matching the walker. The
-	 * RFC-quoted path stays a memcpy. */
-	if (vlen > 0 && memchr(buf + start, '\'', vlen) != NULL) {
+	 * RFC-quoted path stays a memcpy. A pruned value is the json-c dump
+	 * of the pruned text, which holds the same members. */
+	if (vlen > 0 && memchr(val, '\'', vlen) != NULL) {
 		struct json_tokener *tok;
 		struct json_object *obj;
 		const char *dump;
@@ -2599,7 +4120,7 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 
 		tok = json_tokener_new();
 		if (tok == NULL) return 0;
-		obj = json_tokener_parse_ex(tok, buf + start, (int)vlen);
+		obj = json_tokener_parse_ex(tok, val, (int)vlen);
 		json_tokener_free(tok);
 		if (obj == NULL) return -1;
 		dump = json_object_to_json_string(obj);
@@ -2611,14 +4132,83 @@ vm_json_flatten(ln_vm_t *vm, const char *field_name,
 		val = ln_arena_strndup(vm->arena, dump, dlen);
 		json_object_put(obj);
 		vlen = dlen;
-	} else {
+	} else if (val == buf + start) {
 		val = ln_arena_strndup(vm->arena, buf + start, vlen);
 	}
-	if (name == NULL || val == NULL) return 0;
+	if (val == NULL) return 0;
 
 	ln_fast_add_rawjson_static(vm->result, name, fn_len, val, (uint32_t)vlen);
 	return 0;
 }
+
+#ifdef FEATURE_XML
+struct vm_xml_rw {
+	ln_vm_t *vm;
+	uint32_t first_field;
+};
+
+/* rewrite= store for %.:xml%. The value lives only for the call, so it is
+ * copied into the arena first; vm_store_rewritten may copy it again to
+ * apply the entry's transforms. */
+static int
+vm_xml_store(void *cookie, const struct ln_rw_ent *e, const char *val,
+	     size_t len)
+{
+	struct vm_xml_rw *const c = cookie;
+	const char *const v = ln_arena_strndup(c->vm->arena, val, len);
+
+	if (v == NULL)
+		return LN_NOMEM;
+	/* A full result is flagged truncated; the match goes on, as for the
+	 * CEF header fields. */
+	(void)vm_store_rewritten(c->vm, e, v, len, c->first_field);
+	return 0;
+}
+
+/* The walker stores the XML document as a JSON object. Serialize that
+ * object and reuse the JSON flattener so turbo and the walker agree,
+ * including a "." field name, which inlines the root keys. With a
+ * rewrite table, %.:xml% stores the mapped elements and attributes
+ * directly, through the same walk the walker uses. */
+static int
+vm_apply_xml(ln_vm_t *vm, const ln_instr_t *inst, const char *ip,
+	     size_t remaining, size_t *out_consumed)
+{
+	struct json_object *doc = NULL;
+	const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+	const char *rendered;
+	size_t consumed = 0;
+	size_t ignored = 0;
+	int r;
+
+	if (map != NULL) {
+		struct vm_xml_rw c;
+
+		c.vm = vm;
+		c.first_field = vm->result != NULL ? vm->result->n_fields : 0;
+		if (ln_xml_parse_rewrite(ip, remaining, 0, map, vm_xml_store, &c,
+					 &consumed) != 0 || consumed == 0)
+			return -1;
+		*out_consumed = consumed;
+		return 0;
+	}
+	if(ln_xml_parse(ip, remaining, 0, &doc, &consumed) != 0
+	   || doc == NULL || consumed == 0)
+		return -1;
+	rendered = json_object_to_json_string_ext(doc, JSON_C_TO_STRING_PLAIN);
+	if(rendered == NULL) {
+		json_object_put(doc);
+		return -1;
+	}
+	r = vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str),
+			    rendered, strlen(rendered), &ignored, NULL, 0);
+	json_object_put(doc);
+	if(r != 0)
+		return -1;
+	*out_consumed = consumed;
+	return 0;
+}
+#endif
 
 static inline int
 parse_mac48(const char *buf, size_t len, size_t *out_len)
@@ -2662,6 +4252,373 @@ parse_mac48(const char *buf, size_t len, size_t *out_len)
  * entirely and dispatches inline for maximum throughput.
  *============================================================================*/
 
+/*
+ * name=value list. Shared by both dispatchers, kept out of the
+ * computed-goto loop: returns 1 with vm->ip and vm->pc advanced, -1 when
+ * no pair matches.
+ */
+static __attribute__((noinline)) int
+vm_op_name_value(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	/*
+	 * Parse name=value pairs from the remaining input.
+	 * Supports: name=value, name="value", name='value', name= (empty)
+	 * Separator between pairs: whitespace (default) or custom char.
+	 * Assignator between name/value: '=' (default) or custom char.
+	 *
+	 * Each extracted field is added with the context prefix from the
+	 * instruction's name field (e.g., "sns" → fields become "sns.key").
+	 *
+	 * Uses SIMD primitives for scanning where possible.
+	 */
+	const char *ctx_name = turbo_iname(vm, inst, inst->data.char_to.name);
+	const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+	const uint32_t nv_first = vm->result != NULL ? vm->result->n_fields : 0;
+	const char sep = (char)inst->data.char_to.delim;  /* 0 = whitespace */
+	const char ass = (char)inst->data.char_to.ass;     /* 0 = '=' */
+	const char ass_char = ass ? ass : '=';
+	const int ignore_ws = inst->data.char_to.ignore_ws;
+	const char *p;
+	const char *end;
+	int n_pairs;
+	size_t consumed;
+
+	/* Push the context so fields are nested under ctx_name */
+	if (ctx_name[0]) {
+		vm_push_field_ctx(vm, ctx_name, false);
+	}
+
+	p = vm->ip;
+	end = vm->input_end;
+	n_pairs = 0;
+
+	while (p < end) {
+		/* --- Parse name --- */
+		const char *name_start;
+		size_t name_end_off; /* raw distance to assignator */
+		size_t name_len;     /* stored name length (may be trimmed) */
+		const char *val_start;
+		size_t val_len;
+		char *arena_name;
+
+		/* ignore_whitespaces: skip leading whitespace before the name
+		 * (SIMD-accelerated; same whitespace class as isspace). */
+		if (ignore_ws) {
+			p += ln_simd_skip_space(p, (size_t)(end - p));
+			if (p >= end) break;
+		}
+		name_start = p;
+
+		/* Scan for assignator char using SIMD find_char */
+		name_end_off = ln_simd_find_char(p, (size_t)(end - p), ass_char);
+		if (name_end_off >= (size_t)(end - p)) {
+			/* No more assignator found: done */
+			break;
+		}
+
+		/* Validate name: must be non-empty */
+		name_len = name_end_off;
+		if (name_len == 0) break;
+
+		if (ass == 0) {
+			/* Default mode: name must be a contiguous run of valid
+			 * chars immediately followed by '=' (matches the
+			 * standard parser; no trailing-whitespace trim here). */
+			int valid = 1;
+			size_t k;
+			for (k = 0; k < name_len; k++) {
+				unsigned char c = (unsigned char)name_start[k];
+				if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
+					valid = 0;
+					break;
+				}
+			}
+			if (!valid) break;
+		} else if (ignore_ws) {
+			/* Custom assignator: name is anything before ass; trim its
+			 * trailing whitespace to match the standard parser. */
+			while (name_len > 0
+				&& isspace((unsigned char)name_start[name_len - 1]))
+				name_len--;
+			if (name_len == 0) break;
+		}
+
+		p += name_end_off + 1; /* skip name span + assignator */
+
+		/* ignore_whitespaces: skip whitespace between assignator and
+		 * value (SIMD-accelerated). */
+		if (ignore_ws) {
+			p += ln_simd_skip_space(p, (size_t)(end - p));
+		}
+
+		/* --- Parse value --- */
+		if (p < end && (*p == '"' || *p == '\'')) {
+			/* Quoted value */
+			char quote = *p;
+			int backslashes = 0;
+			p++; /* skip opening quote */
+			val_start = p;
+			/* Scan for closing quote, handling backslash escapes */
+			while (p < end) {
+				if (*p == quote && (backslashes % 2 == 0)) break;
+				if (*p == '\\') backslashes++;
+				else backslashes = 0;
+				p++;
+			}
+			val_len = (size_t)(p - val_start);
+			if (p < end && *p == quote) {
+				p++; /* skip closing quote */
+			} else {
+				/* Unterminated quote: fail */
+				break;
+			}
+			/* unescape: remove \ from \\ and \<quote>; fail
+			 * rather than drop the pair if the arena is full */
+			if (inst->data.char_to.unescape
+			    && nv_unescape(vm, val_start, val_len, quote,
+					   &val_start, &val_len) != 0) {
+				if (ctx_name[0]) vm_pop_field_ctx(vm);
+				return -1;
+			}
+		} else {
+			/* Unquoted value: scan to separator */
+			val_start = p;
+			val_len = nv_unquoted_len(p, (size_t)(end - p), sep);
+			p += val_len;
+			/* ignore_whitespaces: trim trailing whitespace from an
+			 * unquoted value (quoted values are kept verbatim). */
+			if (ignore_ws) {
+				while (val_len > 0
+					&& isspace((unsigned char)val_start[val_len - 1]))
+					val_len--;
+			}
+		}
+
+		/* --- Store the field --- */
+		if (map != NULL) {
+			const struct ln_rw_ent *e = ln_rw_lookup(map, name_start, name_len);
+
+			if (e != NULL && vm_store_rewritten(vm, e, val_start, val_len, nv_first) != 0)
+				break;
+		} else {
+			/* Arena-allocate name so it outlives this stack frame */
+			arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
+			if (!arena_name) break;
+
+			/* Replacing add: the walker uses json_object_object_add, so a
+			 * second pair with the same name overwrites the first. */
+			vm_set_key_string(vm, arena_name, val_start, val_len);
+		}
+		n_pairs++;
+
+		/* --- Advance to the next pair ---
+		 * Matches the standard parser: with ignore_whitespaces and a
+		 * custom separator, skip whitespace before the separator; then
+		 * a separator (whitespace when sep == 0) must follow, otherwise
+		 * stop. Finally consume the separator run. */
+		if (ignore_ws && sep) {
+			p += ln_simd_skip_space(p, (size_t)(end - p));
+		}
+		if (p < end
+			&& !(sep ? (*p == sep) : isspace((unsigned char)*p)))
+			break;
+		if (sep) {
+			while (p < end && *p == sep) p++;
+		} else {
+			while (p < end && isspace((unsigned char)*p)) p++;
+		}
+	}
+
+	/* Pop context */
+	if (ctx_name[0]) {
+		vm_pop_field_ctx(vm);
+	}
+
+	/* Must have parsed at least one pair */
+	if (n_pairs == 0) return -1;
+
+	consumed = (size_t)(p - vm->ip);
+	vm->ip += consumed;
+	vm->pc++;
+	return 1;
+}
+
+/*
+ * CEF header and extensions. Shared by both dispatchers, kept out of the
+ * computed-goto loop: returns 1 with vm->ip and vm->pc advanced, -1 when
+ * the field does not match.
+ */
+static __attribute__((noinline)) int
+vm_op_cef_hdr(ln_vm_t *vm, const ln_instr_t *inst)
+{
+	const char *name = turbo_iname(vm, inst, inst->data.str);
+	const struct ln_rw_tab *map = vm_rewrite_tab(vm, inst);
+	const char *p = vm->ip;
+	const char *end = vm->input_end;
+	size_t rem = (size_t)(vm->input_end - vm->ip);
+	int hdr_idx;
+	uint32_t cef_first;
+
+	/* Fixed header field names */
+	static const char *hdr_names[6] = {
+		"DeviceVendor", "DeviceProduct", "DeviceVersion",
+		"SignatureID", "Name", "Severity"
+	};
+
+	/* Must start with "CEF:0|" (6 chars) */
+	if (rem < 6) return -1;
+	if (memcmp(p, "CEF:0|", 6) != 0) return -1;
+	p += 6;
+
+	if (name[0]) {
+		vm_push_field_ctx(vm, name, false);
+	}
+
+	/* With a rewrite table, header fields and extensions share one
+	 * flat namespace: no "Extensions" level, and an extension that
+	 * maps to a header's destination replaces it, as in the walker. */
+	cef_first = vm->result != NULL ? vm->result->n_fields : 0;
+
+	/* Parse 6 pipe-delimited header fields with escape handling */
+	for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
+		const char *field_start = p;
+		const char *field_val;
+		size_t field_len;
+
+		/* Scan for unescaped '|' or end of input */
+		while (p < end) {
+			if (*p == '\\' && p + 1 < end) {
+				p += 2; /* skip escaped char */
+				continue;
+			}
+			if (*p == '|') break;
+			p++;
+		}
+
+		field_len = (size_t)(p - field_start);
+		if (cef_unescape(vm, field_start, field_len, 0,
+						 &field_val, &field_len) != 0) {
+			if (name[0]) vm_pop_field_ctx(vm);
+			return -1;
+		}
+		if (map == NULL) {
+			vm_add_string_field(vm, hdr_names[hdr_idx],
+					    field_val, field_len);
+		} else {
+			const struct ln_rw_ent *e = ln_rw_lookup(map,
+				hdr_names[hdr_idx], cef_hdr_lens[hdr_idx]);
+
+			if (e != NULL)
+				(void)vm_store_rewritten(vm, e, field_val,
+							 field_len, cef_first);
+		}
+
+		/* Every header field ends with '|', the severity too; the
+		 * walker refuses a header that stops before it. */
+		if (p >= end || *p != '|') {
+			if (name[0]) vm_pop_field_ctx(vm);
+			return -1;
+		}
+		p++; /* skip '|' */
+	}
+
+	/* Parse extensions: key=value pairs separated by spaces.
+	 * Push "Extensions" sub-context. Without a rewrite table the
+	 * walker stores "Extensions" even when there are none; the
+	 * context emits {} when it closes empty. */
+	if (map == NULL || p < end) {
+		/* Extensions nest under the field, so compose "<field>.Extensions"
+		 * (the context stack tracks only the top level). */
+		const char *ext_ctx = "Extensions";
+		int n_ext;
+		uint32_t ext_first;
+
+		/* Push the plain segment: the context stack composes the
+		 * full path itself. */
+		if (map == NULL)
+			vm_push_field_ctx(vm, ext_ctx, false);
+		n_ext = 0;
+		ext_first = map != NULL ? cef_first
+			: (vm->result != NULL ? vm->result->n_fields : 0);
+
+		while (p < end) {
+			const char *key_start;
+			size_t eq_off;
+			size_t key_len;
+			const char *val_start;
+			size_t val_len;
+			const char *key_eq;
+			const char *val_span;
+			char *arena_key;
+
+			/* Skip spaces */
+			while (p < end && *p == ' ') p++;
+			if (p >= end) break;
+
+			key_start = p;
+
+			/* Find '=' */
+			key_eq = cef_find_unescaped(p, p, end, '=');
+			if (key_eq == NULL) break;
+			eq_off = (size_t)(key_eq - p);
+
+			key_len = eq_off;
+			if (key_len == 0) break;
+			if (!cef_name_ok(key_start, key_len)) {
+				if (map == NULL) vm_pop_field_ctx(vm);
+				if (name[0]) vm_pop_field_ctx(vm);
+				return -1;
+			}
+
+			p += key_len + 1; /* skip key + '=' */
+
+			val_start = p;
+			cef_take_extension_value(val_start, end, &val_len, &p);
+
+			if (map != NULL) {
+				const struct ln_rw_ent *e;
+
+				if (cef_unescape(vm, val_start, val_len, 1,
+								 &val_span, &val_len) != 0) {
+					if (map == NULL) vm_pop_field_ctx(vm);
+					if (name[0]) vm_pop_field_ctx(vm);
+					return -1;
+				}
+				e = ln_rw_lookup(map, key_start, key_len);
+				if (e != NULL && vm_store_rewritten(vm, e,
+						val_span, val_len, ext_first) != 0)
+					break;
+				n_ext++;
+				continue;
+			}
+			arena_key = ln_arena_strndup(vm->arena,
+						key_start, key_len);
+			if (!arena_key) break;
+			if (cef_unescape(vm, val_start, val_len, 1,
+							 &val_span, &val_len) != 0) {
+				if (map == NULL) vm_pop_field_ctx(vm);
+				if (name[0]) vm_pop_field_ctx(vm);
+				return -1;
+			}
+			vm_set_key_string(vm, arena_key,
+								val_span, val_len);
+			n_ext++;
+		}
+
+		if (map == NULL)
+			vm_pop_field_ctx(vm); /* pop Extensions */
+		(void)n_ext;
+	}
+
+	if (name[0]) {
+		vm_pop_field_ctx(vm);
+	}
+
+	vm->ip = p;
+	vm->pc++;
+	return 1;
+}
+
 static int __attribute__((unused))
 vm_exec_instr(ln_vm_t *vm)
 {
@@ -2691,6 +4648,8 @@ vm_exec_instr(ln_vm_t *vm)
 	case OP_MATCH:
 		vm->matched_rule = inst->data.str;
 		if (vm->result) {
+			if (vm->result->flags & LN_FRESULT_SUPERSEDE)
+				vm_resolve_supersedes(vm->result);
 			ln_fast_set_rule_id(vm->result, inst->data.str);
 		}
 		return 0;
@@ -2732,7 +4691,8 @@ vm_exec_instr(ln_vm_t *vm)
 	/*=== Field Context ===*/
 
 	case OP_CTX_PUSH: {
-		if (!vm_push_field_ctx(vm, turbo_iname(vm, inst, inst->data.str), false)) return -1;
+		if (!vm_push_field_ctx_ex(vm, turbo_iname(vm, inst, inst->data.str), false,
+					  (inst->flags & LN_INSTR_F_REBOUND) != 0)) return -1;
 		vm->pc++;
 		return 1;
 	}
@@ -2762,7 +4722,7 @@ vm_exec_instr(ln_vm_t *vm)
 		/* Bound inline compare to the 60-byte union (security audit #6b). */
 		if (len > LN_INSTR_MAX_INLINE) return -1;
 		if (remaining < len) return -1;
-		if (memcmp(vm->ip, inst->data.str, len) != 0) return -1;
+		if (!lit_eq(vm->ip, inst->data.str, len)) return -1;
 		vm->ip += len;
 		vm->pc++;
 		return 1;
@@ -2814,21 +4774,27 @@ vm_exec_instr(ln_vm_t *vm)
 
 	/*=== Fields ===*/
 
+	case OP_FIELD_STRING: {
+		size_t voff, vlen;
+		size_t n = str_plain_len(inst, vm->ip, remaining, &voff, &vlen);
+
+		if (n != 0)
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    vm->ip + voff, vlen);
+		else if (vm_field_string(vm, inst, vm->ip, remaining, &n) != 0)
+			return -1;
+		vm->ip += n;
+		vm->pc++;
+		return 1;
+	}
+
 	case OP_FIELD_WORD: {
 		const char *name = turbo_iname(vm, inst, inst->data.str);
 		ln_span_t span;
 
 		if (UNLIKELY(inst->aux != 0)) {
 			size_t n = 0;
-			if (inst->aux == 1) {
-				while (n < remaining) {
-					unsigned char c = (unsigned char)vm->ip[n];
-					if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-					      || (c >= 'A' && c <= 'F')))
-						break;
-					n++;
-				}
-			} else if (inst->aux == 2) {
+			if (inst->aux == 2) {
 				while (n < remaining
 				       && isalpha((unsigned char)vm->ip[n]))
 					n++;
@@ -2951,6 +4917,14 @@ vm_exec_instr(ln_vm_t *vm)
 		const char *name = turbo_iname(vm, inst, inst->data.str);
 		size_t start, len, consumed;
 
+		if (inst->aux == 1) {
+			consumed = vm_op_quoted_esc(vm, name, vm->ip, remaining);
+			if (consumed == 0)
+				return -1;
+			vm->ip += consumed;
+			vm->pc++;
+			return 1;
+		}
 		if (parse_op_quoted(vm->ip, remaining, &start, &len, &consumed,
 				    inst->aux) != 0) return -1;
 
@@ -3087,11 +5061,22 @@ vm_exec_instr(ln_vm_t *vm)
 			return 1;
 		}
 
-		if (inst->aux == 1) {
+		if (inst->aux == LN_DATE_AUX_ISO) {
 			if (ln_simd_iso_date(vm->ip, remaining, &span) != LN_SIMD_OK)
 				return -1;
 			vm_add_string_field(vm, name, span.start, span.len);
 			vm->ip += span.consumed;
+			vm->pc++;
+			return 1;
+		}
+		if (inst->aux == LN_DATE_AUX_RFC3164 || inst->aux == LN_DATE_AUX_RFC5424) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    vm->ip, remaining);
+
+			if (dlen == 0)
+				return -1;
+			vm_add_string_field(vm, name, vm->ip, dlen);
+			vm->ip += dlen;
 			vm->pc++;
 			return 1;
 		}
@@ -3110,12 +5095,30 @@ vm_exec_instr(ln_vm_t *vm)
 		size_t len;
 
 		/* SIMD-flatten nested JSON into dotted flat keys. */
-		if (vm_json_flatten(vm, name, vm->ip, remaining, &len) != 0)
+		if (vm_json_flatten(vm, name, vm->ip, remaining, &len,
+				    vm_rewrite_tab(vm, inst),
+				    inst->flags & LN_INSTR_F_SKIPEMPTY) != 0)
 			return -1;
 
 		vm->ip += len;
 		vm->pc++;
 		return 1;
+	}
+
+	case OP_FIELD_XML: {
+#ifdef FEATURE_XML
+		size_t consumed;
+
+		if (vm_apply_xml(vm, inst, vm->ip, remaining, &consumed) != 0)
+			return -1;
+		vm->ip += consumed;
+		vm->pc++;
+		return 1;
+#else
+		(void)inst;
+		(void)remaining;
+		return -1;
+#endif
 	}
 
 	case OP_FIELD_MAC: {
@@ -3132,181 +5135,8 @@ vm_exec_instr(ln_vm_t *vm)
 
 	/*=== Name-Value-List ===*/
 
-	case OP_FIELD_NAME_VALUE: {
-		/*
-		 * Parse name=value pairs from the remaining input.
-		 * Supports: name=value, name="value", name='value', name= (empty)
-		 * Separator between pairs: whitespace (default) or custom char.
-		 * Assignator between name/value: '=' (default) or custom char.
-		 *
-		 * Each extracted field is added with the context prefix from the
-		 * instruction's name field (e.g., "sns" → fields become "sns.key").
-		 *
-		 * Uses SIMD primitives for scanning where possible.
-		 */
-		const char *ctx_name = turbo_iname(vm, inst, inst->data.char_to.name);
-		const char sep = (char)inst->data.char_to.delim;  /* 0 = whitespace */
-		const char ass = (char)inst->data.char_to.ass;     /* 0 = '=' */
-		const char ass_char = ass ? ass : '=';
-		const int ignore_ws = inst->data.char_to.ignore_ws;
-		const char *p;
-		const char *end;
-		int n_pairs;
-		size_t consumed;
-
-		/* Push the context so fields are nested under ctx_name */
-		if (ctx_name[0]) {
-			vm_push_field_ctx(vm, ctx_name, false);
-		}
-
-		p = vm->ip;
-		end = vm->ip + remaining;
-		n_pairs = 0;
-
-		while (p < end) {
-			/* --- Parse name --- */
-			const char *name_start;
-			size_t name_end_off; /* raw distance to assignator */
-			size_t name_len;     /* stored name length (may be trimmed) */
-			const char *val_start;
-			size_t val_len;
-			char *arena_name;
-
-			/* ignore_whitespaces: skip leading whitespace before the name
-			 * (SIMD-accelerated; same whitespace class as isspace). */
-			if (ignore_ws) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-				if (p >= end) break;
-			}
-			name_start = p;
-
-			/* Scan for assignator char using SIMD find_char */
-			name_end_off = ln_simd_find_char(p, (size_t)(end - p), ass_char);
-			if (name_end_off >= (size_t)(end - p)) {
-				/* No more assignator found: done */
-				break;
-			}
-
-			/* Validate name: must be non-empty */
-			name_len = name_end_off;
-			if (name_len == 0) break;
-
-			if (ass == 0) {
-				/* Default mode: name must be a contiguous run of valid
-				 * chars immediately followed by '=' (matches the
-				 * standard parser; no trailing-whitespace trim here). */
-				int valid = 1;
-				size_t k;
-				for (k = 0; k < name_len; k++) {
-					unsigned char c = (unsigned char)name_start[k];
-					if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
-						valid = 0;
-						break;
-					}
-				}
-				if (!valid) break;
-			} else if (ignore_ws) {
-				/* Custom assignator: name is anything before ass; trim its
-				 * trailing whitespace to match the standard parser. */
-				while (name_len > 0
-					&& isspace((unsigned char)name_start[name_len - 1]))
-					name_len--;
-				if (name_len == 0) break;
-			}
-
-			p += name_end_off + 1; /* skip name span + assignator */
-
-			/* ignore_whitespaces: skip whitespace between assignator and
-			 * value (SIMD-accelerated). */
-			if (ignore_ws) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-			}
-
-			/* --- Parse value --- */
-			if (p < end && (*p == '"' || *p == '\'')) {
-				/* Quoted value */
-				char quote = *p;
-				int backslashes = 0;
-				p++; /* skip opening quote */
-				val_start = p;
-				/* Scan for closing quote, handling backslash escapes */
-				while (p < end) {
-					if (*p == quote && (backslashes % 2 == 0)) break;
-					if (*p == '\\') backslashes++;
-					else backslashes = 0;
-					p++;
-				}
-				val_len = (size_t)(p - val_start);
-				if (p < end && *p == quote) {
-					p++; /* skip closing quote */
-				} else {
-					/* Unterminated quote: fail */
-					break;
-				}
-			} else {
-				/* Unquoted value: scan to separator */
-				val_start = p;
-				if (sep) {
-					/* Custom separator */
-					size_t off = ln_simd_find_char(p, (size_t)(end - p), sep);
-					val_len = (off < (size_t)(end - p)) ? off : (size_t)(end - p);
-				} else {
-					/* Whitespace separator: scan to first whitespace */
-					val_len = 0;
-					while (p + val_len < end && !isspace((unsigned char)p[val_len]))
-						val_len++;
-				}
-				p += val_len;
-				/* ignore_whitespaces: trim trailing whitespace from an
-				 * unquoted value (quoted values are kept verbatim). */
-				if (ignore_ws) {
-					while (val_len > 0
-						&& isspace((unsigned char)val_start[val_len - 1]))
-						val_len--;
-				}
-			}
-
-			/* --- Store the field --- */
-			/* Arena-allocate name so it outlives this stack frame */
-			arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
-			if (!arena_name) break;
-
-			/* Replacing add: the walker uses json_object_object_add, so a
-			 * second pair with the same name overwrites the first. */
-			vm_set_string_field(vm, arena_name, val_start, val_len);
-			n_pairs++;
-
-			/* --- Advance to the next pair ---
-			 * Matches the standard parser: with ignore_whitespaces and a
-			 * custom separator, skip whitespace before the separator; then
-			 * a separator (whitespace when sep == 0) must follow, otherwise
-			 * stop. Finally consume the separator run. */
-			if (ignore_ws && sep) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-			}
-			if (p < end
-				&& !(sep ? (*p == sep) : isspace((unsigned char)*p)))
-				break;
-			if (sep) {
-				while (p < end && *p == sep) p++;
-			} else {
-				while (p < end && isspace((unsigned char)*p)) p++;
-			}
-		}
-
-		/* Pop context */
-		if (ctx_name[0]) {
-			vm_pop_field_ctx(vm);
-		}
-
-		/* Must have parsed at least one pair */
-		if (n_pairs == 0) return -1;
-
-		consumed = (size_t)(p - vm->ip);
-		vm->ip += consumed;
-		vm->pc++;
-		return 1;
-	}
+	case OP_FIELD_NAME_VALUE:
+		return vm_op_name_value(vm, inst);
 
 	/*=== Skipping ===*/
 
@@ -3320,16 +5150,10 @@ vm_exec_instr(ln_vm_t *vm)
 		return 1;
 	}
 
-	case OP_SKIP_SPACE1: {
-		size_t skipped;
-		if (remaining == 0 || !isspace((unsigned char)vm->ip[0])) return -1;
-		skipped = 1;
-		while (skipped < remaining && isspace((unsigned char)vm->ip[skipped]))
-			skipped++;
-		vm->ip += skipped;
+	case OP_SKIP_SPACE0:
+		vm->ip += ln_simd_skip_space(vm->ip, remaining);
 		vm->pc++;
 		return 1;
-	}
 
 	case OP_SKIP_N: {
 		uint16_t n = inst->aux;
@@ -3385,6 +5209,11 @@ vm_exec_instr(ln_vm_t *vm)
 		return 1;
 	}
 
+	case OP_FIELD_XF:
+		vm_field_xf(vm, inst);
+		vm->pc++;
+		return 1;
+
 	case OP_STATIC_FIELD: {
 		/* Add a pre-baked key=value field from compile-time annotation resolution.
 		 * key is in data.kv.key (null-terminated), key length in aux.
@@ -3401,7 +5230,7 @@ vm_exec_instr(ln_vm_t *vm)
 							    + inst->data.kv_pool.val_off;
 
 					if (annot)
-						ln_fast_set_string_static(vm->result, k,
+						ln_fast_set_string_static(vm->result, vm_field_floor(vm), k,
 								inst->aux, v,
 								inst->data.kv_pool.val_len);
 					else
@@ -3414,7 +5243,7 @@ vm_exec_instr(ln_vm_t *vm)
 					(uint32_t)strlen(inst->data.kv.val);
 
 				if (annot)
-					ln_fast_set_string_static(vm->result,
+					ln_fast_set_string_static(vm->result, vm_field_floor(vm),
 							inst->data.kv.key, inst->aux,
 							inst->data.kv.val, vlen);
 				else
@@ -3547,143 +5376,22 @@ vm_exec_instr(ln_vm_t *vm)
 
 	/*=== CEF header ===*/
 
-	case OP_CEF_HDR: {
-		const char *name = turbo_iname(vm, inst, inst->data.str);
-		const char *p = vm->ip;
-		const char *end = vm->input_end;
-		size_t rem = remaining;
-		int hdr_idx;
-
-		/* Fixed header field names */
-		static const char *hdr_names[6] = {
-			"DeviceVendor", "DeviceProduct", "DeviceVersion",
-			"SignatureID", "Name", "Severity"
-		};
-
-		/* Must start with "CEF:0|" (6 chars) */
-		if (rem < 6) return -1;
-		if (memcmp(p, "CEF:0|", 6) != 0) return -1;
-		p += 6;
-
-		if (name[0]) {
-			vm_push_field_ctx(vm, name, false);
-		}
-
-		/* Parse 6 pipe-delimited header fields with escape handling */
-		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
-			const char *field_start = p;
-			const char *field_val;
-			size_t field_len;
-
-			/* Scan for unescaped '|' or end of input */
-			while (p < end) {
-				if (*p == '\\' && p + 1 < end) {
-					p += 2; /* skip escaped char */
-					continue;
-				}
-				if (*p == '|') break;
-				p++;
-			}
-
-			field_len = (size_t)(p - field_start);
-			if (cef_unescape(vm, field_start, field_len, 0,
-							 &field_val, &field_len) != 0) {
-				if (name[0]) vm_pop_field_ctx(vm);
-				return -1;
-			}
-			vm_add_string_field(vm, hdr_names[hdr_idx],
-								field_val, field_len);
-
-			if (hdr_idx < 5) {
-				/* Expect pipe separator between fields */
-				if (p >= end || *p != '|') {
-					if (name[0]) vm_pop_field_ctx(vm);
-					return -1;
-				}
-				p++; /* skip '|' */
-			} else {
-				/* After last header field, skip '|' if present */
-				if (p < end && *p == '|') p++;
-			}
-		}
-
-		/* Parse extensions: key=value pairs separated by spaces.
-		 * Push "Extensions" sub-context. */
-		if (p < end) {
-			/* Extensions nest under the field, so compose "<field>.Extensions"
-			 * (the context stack tracks only the top level). */
-			const char *ext_ctx = "Extensions";
-			int n_ext;
-
-			/* Push the plain segment: the context stack composes the
-			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
-			n_ext = 0;
-
-			while (p < end) {
-				const char *key_start;
-				size_t eq_off;
-				size_t key_len;
-				const char *val_start;
-				size_t val_len;
-				const char *key_eq;
-				const char *val_span;
-				char *arena_key;
-
-				/* Skip spaces */
-				while (p < end && *p == ' ') p++;
-				if (p >= end) break;
-
-				key_start = p;
-
-				/* Find '=' */
-				key_eq = cef_find_unescaped(p, p, end, '=');
-				if (key_eq == NULL) break;
-				eq_off = (size_t)(key_eq - p);
-
-				key_len = eq_off;
-				if (key_len == 0) break;
-				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
-					if (name[0]) vm_pop_field_ctx(vm);
-					return -1;
-				}
-
-				p += key_len + 1; /* skip key + '=' */
-
-				val_start = p;
-				cef_take_extension_value(val_start, end, &val_len, &p);
-
-				arena_key = ln_arena_strndup(vm->arena,
-							key_start, key_len);
-				if (!arena_key) break;
-				if (cef_unescape(vm, val_start, val_len, 1,
-								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
-					if (name[0]) vm_pop_field_ctx(vm);
-					return -1;
-				}
-				vm_set_string_field(vm, arena_key,
-									val_span, val_len);
-				n_ext++;
-			}
-
-			vm_pop_field_ctx(vm); /* pop Extensions */
-			(void)n_ext;
-		}
-
-		if (name[0]) {
-			vm_pop_field_ctx(vm);
-		}
-
-		vm->ip = p;
-		vm->pc++;
-		return 1;
-	}
+	case OP_CEF_HDR:
+		return vm_op_cef_hdr(vm, inst);
 
 	/*=== Debug ===*/
 
 	case OP_NOP:
+		vm->pc++;
+		return 1;
+
+	case OP_BIND:
+		vm_bind(vm, inst);
+		vm->pc++;
+		return 1;
+
+	case OP_KEEP_LAST:
+		vm_keep_last(vm, inst);
 		vm->pc++;
 		return 1;
 
@@ -3710,7 +5418,7 @@ vm_exec_instr(ln_vm_t *vm)
  * interpreter even when the outer loop is computed-goto.
  */
 static int
-vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
+vm_exec_sub_run(ln_vm_t *vm, uint32_t target_pc)
 {
 	uint8_t call0 = (uint8_t)vm->call_sp;
 	uint8_t fork0 = (uint8_t)vm->fork_sp;
@@ -3761,11 +5469,24 @@ vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
 	return 0;
 }
 
+static int
+vm_exec_sub(ln_vm_t *vm, uint32_t target_pc)
+{
+	const uint8_t floor0 = vm->sub_floor;
+	int r;
+
+	vm->sub_floor = vm->result ? vm->result->n_fields : 0;
+	r = vm_exec_sub_run(vm, target_pc);
+	vm->sub_floor = floor0;
+	return r;
+}
+
 /*
  * Length-bounded reparse of a RAW_JSON span. write_field_value emits the
  * same span verbatim; a named repeat has to reify it as a json_object.
- * Fall back to the raw string if the span is not valid JSON, so the field
- * is never silently dropped to null.
+ * A span holding JSON null gives NULL, the null value. Any other span that
+ * is not valid JSON falls back to the raw string, so the field is never
+ * silently dropped to null.
  */
 static json_object *
 vm_parse_raw_json(const char *s, uint32_t slen)
@@ -3778,6 +5499,19 @@ vm_parse_raw_json(const char *s, uint32_t slen)
 	jtok = json_tokener_new();
 	if (jtok != NULL) {
 		jval = json_tokener_parse_ex(jtok, s, (int)slen);
+		/* A bare number, true, false or null has no closing delimiter,
+		 * so the tokener waits for more input. Feeding the terminating
+		 * NUL ends the value; a JSON null then comes back as NULL with
+		 * success, which is what vm_field_json returns for a null. */
+		if (jval == NULL
+		    && fjson_tokener_get_error(jtok) == fjson_tokener_continue) {
+			jval = json_tokener_parse_ex(jtok, "", 1);
+			if (jval == NULL
+			    && fjson_tokener_get_error(jtok) == fjson_tokener_success) {
+				json_tokener_free(jtok);
+				return NULL;
+			}
+		}
 		json_tokener_free(jtok);
 	}
 	if (jval != NULL)
@@ -3816,6 +5550,36 @@ ln_turbo_field_json(const ln_fast_field_t *f)
 	return vm_field_json(f);
 }
 
+/*
+ * Add a field of a repeat iteration to its object. A dotted name comes from
+ * a custom type inside the repeat body (w.k for %w:@u% with %k:...%), and is
+ * nested the way the top-level result nests it. A name with an empty
+ * segment is stored as one key. Takes ownership of val on success.
+ */
+static int
+vm_pack_add(json_object *obj, char *key, json_object *val)
+{
+	char *dot = strchr(key, '.');
+
+	while (dot != NULL && dot != key && dot[1] != '\0' && dot[1] != '.') {
+		json_object *child = NULL;
+
+		*dot = '\0';
+		if (!json_object_object_get_ex(obj, key, &child)
+		    || !json_object_is_type(child, json_type_object)) {
+			child = json_object_new_object();
+			if (child == NULL)
+				return -1;
+			json_object_object_add(obj, key, child);
+		}
+		obj = child;
+		key = dot + 1;
+		dot = strchr(key, '.');
+	}
+	json_object_object_add(obj, key, val);
+	return 0;
+}
+
 static json_object *
 vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 {
@@ -3828,7 +5592,6 @@ vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 	for (i = n0; i < res->n_fields; i++) {
 		const ln_fast_field_t *f = &res->fields[i];
 		json_object *val;
-		const char *key;
 		char keybuf[256];
 
 		if (f->name == NULL || f->name_len == 0)
@@ -3843,9 +5606,15 @@ vm_pack_iter(ln_fast_result_t *res, uint8_t n0)
 			continue;
 		memcpy(keybuf, f->name, f->name_len);
 		keybuf[f->name_len] = '\0';
-		key = keybuf;
 		val = vm_field_json(f);
-		json_object_object_add(obj, key, val);
+		if (vm_pack_add(obj, keybuf, val) != 0) {
+			if (val != NULL)
+				json_object_put(val);
+			json_object_put(obj);
+			if (dot_val != NULL)
+				json_object_put(dot_val);
+			return NULL;
+		}
 	}
 	if (dot_val != NULL) {
 		json_object_put(obj);
@@ -3863,6 +5632,7 @@ vm_repeat(ln_vm_t *vm, const ln_instr_t *inst)
 	int merge;
 	int permit;
 	int n_iter = 0;
+	const char *last_good;
 	json_object *arr = NULL;
 	const char *js;
 	char *copy;
@@ -3892,21 +5662,40 @@ vm_repeat(ln_vm_t *vm, const ln_instr_t *inst)
 		}
 	}
 
+	/* Where the walker resumes on a permitted parser miss: after the last
+	 * element that parsed, before the separator that followed it. */
+	last_good = vm->ip;
 	for (;;) {
 		uint8_t n0 = vm->result ? vm->result->n_fields : 0;
 		int pr;
 
 		vm->fail_on_dup = (inst->aux & 1) != 0;
-		pr = vm_exec_sub(vm, parser_pc);
+		/* Each iteration is packed into its own object, so its field
+		 * names are relative to it. Under a custom type the context
+		 * would prefix them (x.v, x..); the root context keeps them
+		 * bare, as in the standard parser. */
+		if (name != NULL && !merge) {
+			if (!vm_push_field_ctx(vm, ".", false))
+				goto fail;
+			pr = vm_exec_sub(vm, parser_pc);
+			vm_pop_field_ctx(vm);
+		} else {
+			pr = vm_exec_sub(vm, parser_pc);
+		}
 		vm->fail_on_dup = 0;
 		if (pr != 0) {
 			/* Walker: a parser miss fails the whole repeat unless
 			 * permitMismatchInParser, which keeps what was collected. */
-			if (permit)
+			if (permit) {
+				if (vm->result)
+					vm->result->n_fields = n0;
+				vm->ip = last_good;
 				break;
+			}
 			goto fail;
 		}
 		n_iter++;
+		last_good = vm->ip;
 		if (!merge && name != NULL && vm->result) {
 			json_object *elem = vm_pack_iter(vm->result, n0);
 			if (elem == NULL)
@@ -3993,7 +5782,10 @@ ln_vm_exec(ln_vm_t *vm, const ln_program_t *prog,
 	vm->ip = input;
 	vm->fork_sp = 0;
 	vm->call_sp = 0;
+	vm->keep_dropped = 0;
+	vm->bind_line0 = vm->bind_seq;
 	vm->field_ctx_sp = 0;
+	vm->sub_floor = 0;
 	vm->result = result;
 	vm->instr_count = 0;
 	vm->backtrack_count = 0;
@@ -4089,6 +5881,8 @@ ln_vm_continue(ln_vm_t *vm)
 		const ln_instr_t *inst = INST();
 		vm->matched_rule = inst->data.str;
 		if (vm->result) {
+			if (vm->result->flags & LN_FRESULT_SUPERSEDE)
+				vm_resolve_supersedes(vm->result);
 			ln_fast_set_rule_id(vm->result, inst->data.str);
 		}
 		WRITEBACK();
@@ -4154,7 +5948,8 @@ ln_vm_continue(ln_vm_t *vm)
 
 	CASE(ctx_push) {
 		const ln_instr_t *inst = INST();
-		if (UNLIKELY(!vm_push_field_ctx(vm, turbo_iname(vm, inst, inst->data.str), false))) {
+		if (UNLIKELY(!vm_push_field_ctx_ex(vm, turbo_iname(vm, inst, inst->data.str), false,
+						   (inst->flags & LN_INSTR_F_REBOUND) != 0))) {
 			WRITEBACK();
 			BACKTRACK();
 		}
@@ -4207,7 +6002,7 @@ ln_vm_continue(ln_vm_t *vm)
 			WRITEBACK();
 			BACKTRACK();
 		}
-		if (UNLIKELY(memcmp(ip, inst->data.str, len) != 0)) {
+		if (UNLIKELY(!lit_eq(ip, inst->data.str, len))) {
 			WRITEBACK();
 			BACKTRACK();
 		}
@@ -4299,21 +6094,31 @@ ln_vm_continue(ln_vm_t *vm)
 	 * Field Extraction Opcodes
 	 *=================================================================*/
 
+	CASE(field_string) {
+		const ln_instr_t *inst = INST();
+		size_t voff, vlen;
+		size_t n = str_plain_len(inst, ip, REMAINING(), &voff, &vlen);
+
+		vm->ip = ip;
+		if (LIKELY(n != 0)) {
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    ip + voff, vlen);
+		} else if (UNLIKELY(vm_field_string(vm, inst, ip, REMAINING(), &n) != 0)) {
+			WRITEBACK();
+			BACKTRACK();
+		}
+		ip += n;
+		pc++;
+		DISPATCH();
+	}
+
 	CASE(field_word) {
 		const ln_instr_t *inst = INST();
 		ln_span_t span;
 		if (UNLIKELY(inst->aux != 0)) {
 			size_t n = 0;
 			size_t rem = REMAINING();
-			if (inst->aux == 1) {
-				while (n < rem) {
-					unsigned char c = (unsigned char)ip[n];
-					if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-					      || (c >= 'A' && c <= 'F')))
-						break;
-					n++;
-				}
-			} else if (inst->aux == 2) {
+			if (inst->aux == 2) {
 				while (n < rem && isalpha((unsigned char)ip[n]))
 					n++;
 			} else {
@@ -4465,6 +6270,18 @@ ln_vm_continue(ln_vm_t *vm)
 	CASE(field_quoted) {
 		const ln_instr_t *inst = INST();
 		size_t start, len, consumed;
+		if (UNLIKELY(inst->aux == 1)) {
+			vm->ip = ip;
+			consumed = vm_op_quoted_esc(vm, turbo_iname(vm, inst, inst->data.str),
+						    ip, REMAINING());
+			if (consumed == 0) {
+				WRITEBACK();
+				BACKTRACK();
+			}
+			ip += consumed;
+			pc++;
+			DISPATCH();
+		}
 		if (UNLIKELY(parse_op_quoted(ip, REMAINING(), &start, &len, &consumed,
 					     inst->aux) != 0)) {
 			WRITEBACK();
@@ -4561,13 +6378,34 @@ ln_vm_continue(ln_vm_t *vm)
 		 * On parse failure BACKTRACK restores result->n_fields from the
 		 * fork snapshot, rolling back any partially-emitted leaves. */
 		if (UNLIKELY(vm_json_flatten(vm, turbo_iname(vm, inst, inst->data.str), ip,
-					     REMAINING(), &len) != 0)) {
+					     REMAINING(), &len, vm_rewrite_tab(vm, inst),
+					     inst->flags & LN_INSTR_F_SKIPEMPTY) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
 		ip += len;
 		pc++;
 		DISPATCH();
+	}
+
+	CASE(field_xml) {
+#ifdef FEATURE_XML
+		const ln_instr_t *inst = INST();
+		size_t consumed;
+
+		vm->ip = ip;
+		if (UNLIKELY(vm_apply_xml(vm, inst, ip, REMAINING(), &consumed) != 0)) {
+			WRITEBACK();
+			BACKTRACK();
+		}
+		ip += consumed;
+		pc++;
+		DISPATCH();
+#else
+		(void)ip;
+		WRITEBACK();
+		BACKTRACK();
+#endif
 	}
 
 	CASE(field_mac) {
@@ -4676,7 +6514,23 @@ ln_vm_continue(ln_vm_t *vm)
 			pc++;
 			DISPATCH();
 		}
-		if (UNLIKELY(inst->aux == 1)) {
+		if (LIKELY(inst->aux == LN_DATE_AUX_RFC3164
+			   || inst->aux == LN_DATE_AUX_RFC5424)) {
+			const size_t dlen = turbo_date_span(inst->aux == LN_DATE_AUX_RFC5424,
+							    ip, REMAINING());
+
+			if (UNLIKELY(dlen == 0)) {
+				WRITEBACK();
+				BACKTRACK();
+			}
+			vm->ip = ip;
+			vm_add_string_field(vm, turbo_iname(vm, inst, inst->data.str),
+					    ip, dlen);
+			ip += dlen;
+			pc++;
+			DISPATCH();
+		}
+		if (UNLIKELY(inst->aux == LN_DATE_AUX_ISO)) {
 			if (UNLIKELY(ln_simd_iso_date(ip, REMAINING(), &span) != LN_SIMD_OK)) {
 				WRITEBACK();
 				BACKTRACK();
@@ -4707,157 +6561,14 @@ ln_vm_continue(ln_vm_t *vm)
 	}
 
 	CASE(field_name_value) {
-		/*
-		 * Parse name=value pairs.  This handler modifies vm->ip directly
-		 * because it uses vm_add_string_field() and vm_push/pop_field_ctx()
-		 * which read vm state.
-		 */
-		const ln_instr_t *inst = INST();
-		const char *ctx_name;
-		const char *p;
-		const char *end;
-		char sep;
-		char ass;
-		char ass_char;
-		int ignore_ws;
-		int n_pairs;
-
 		vm->ip = ip;
 		vm->pc = pc;
-
-		ctx_name = turbo_iname(vm, inst, inst->data.char_to.name);
-		sep = (char)inst->data.char_to.delim;
-		ass = (char)inst->data.char_to.ass;
-		ass_char = ass ? ass : '=';
-		ignore_ws = inst->data.char_to.ignore_ws;
-
-		if (ctx_name[0]) {
-			vm_push_field_ctx(vm, ctx_name, false);
-		}
-
-		p = ip;
-		end = input_end;
-		n_pairs = 0;
-
-		while (p < end) {
-			const char *name_start;
-			size_t name_end_off; /* raw distance to assignator */
-			size_t name_len;     /* stored name length (may be trimmed) */
-			const char *val_start;
-			size_t val_len;
-			char *arena_name;
-
-			/* ignore_whitespaces: skip leading whitespace before the name
-			 * (SIMD-accelerated; same whitespace class as isspace). */
-			if (ignore_ws) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-				if (p >= end) break;
-			}
-			name_start = p;
-
-			name_end_off = ln_simd_find_char(p, (size_t)(end - p), ass_char);
-			if (name_end_off >= (size_t)(end - p)) break;
-
-			name_len = name_end_off;
-			if (name_len == 0) break;
-
-			if (ass == 0) {
-				/* Default mode: contiguous valid-char name followed by '='
-				 * (matches the standard parser; no trailing-ws trim). */
-				int valid = 1;
-				size_t k;
-				for (k = 0; k < name_len; k++) {
-					unsigned char c = (unsigned char)name_start[k];
-					if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
-						valid = 0;
-						break;
-					}
-				}
-				if (!valid) break;
-			} else if (ignore_ws) {
-				/* Custom assignator: trim the name's trailing whitespace. */
-				while (name_len > 0
-					&& isspace((unsigned char)name_start[name_len - 1]))
-					name_len--;
-				if (name_len == 0) break;
-			}
-
-			p += name_end_off + 1; /* skip name span + assignator */
-
-			/* ignore_whitespaces: skip whitespace between assignator and
-			 * value (SIMD-accelerated). */
-			if (ignore_ws) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-			}
-
-			if (p < end && (*p == '"' || *p == '\'')) {
-				char quote = *p;
-				int backslashes = 0;
-				p++;
-				val_start = p;
-				while (p < end) {
-					if (*p == quote && (backslashes % 2 == 0)) break;
-					if (*p == '\\') backslashes++;
-					else backslashes = 0;
-					p++;
-				}
-				val_len = (size_t)(p - val_start);
-				if (p < end && *p == quote) {
-					p++;
-				} else {
-					break;
-				}
-			} else {
-				val_start = p;
-				if (sep) {
-					size_t off = ln_simd_find_char(p, (size_t)(end - p), sep);
-					val_len = (off < (size_t)(end - p)) ? off : (size_t)(end - p);
-				} else {
-					val_len = 0;
-					while (p + val_len < end && !isspace((unsigned char)p[val_len]))
-						val_len++;
-				}
-				p += val_len;
-				/* ignore_whitespaces: trim trailing ws from unquoted value */
-				if (ignore_ws) {
-					while (val_len > 0
-						&& isspace((unsigned char)val_start[val_len - 1]))
-						val_len--;
-				}
-			}
-
-			/* Arena-allocate name so it outlives this stack frame */
-			arena_name = ln_arena_strndup(vm->arena, name_start, name_len);
-			if (!arena_name) break;
-
-			vm_set_string_field(vm, arena_name, val_start, val_len);
-			n_pairs++;
-
-			/* Advance to the next pair (see scalar handler for rationale). */
-			if (ignore_ws && sep) {
-				p += ln_simd_skip_space(p, (size_t)(end - p));
-			}
-			if (p < end
-				&& !(sep ? (*p == sep) : isspace((unsigned char)*p)))
-				break;
-			if (sep) {
-				while (p < end && *p == sep) p++;
-			} else {
-				while (p < end && isspace((unsigned char)*p)) p++;
-			}
-		}
-
-		if (ctx_name[0]) {
-			vm_pop_field_ctx(vm);
-		}
-
-		if (UNLIKELY(n_pairs == 0)) {
+		if (UNLIKELY(vm_op_name_value(vm, INST()) < 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
-
-		ip = p;
-		pc++;
+		ip = vm->ip;
+		pc = vm->pc;
 		DISPATCH();
 	}
 
@@ -4881,18 +6592,8 @@ ln_vm_continue(ln_vm_t *vm)
 		DISPATCH();
 	}
 
-	CASE(skip_space1) {
-		size_t rem;
-		size_t skipped;
-		rem = REMAINING();
-		if (UNLIKELY(rem == 0 || !isspace((unsigned char)ip[0]))) {
-			WRITEBACK();
-			BACKTRACK();
-		}
-		skipped = 1;
-		while (skipped < rem && isspace((unsigned char)ip[skipped]))
-			skipped++;
-		ip += skipped;
+	CASE(skip_space0) {
+		ip += ln_simd_skip_space(ip, REMAINING());
 		pc++;
 		DISPATCH();
 	}
@@ -4976,6 +6677,12 @@ ln_vm_continue(ln_vm_t *vm)
 		DISPATCH();
 	}
 
+	CASE(field_xf) {
+		vm_field_xf(vm, INST());
+		pc++;
+		DISPATCH();
+	}
+
 	CASE(static_field) {
 		const ln_instr_t *inst = INST();
 		if (vm->result) {
@@ -5003,7 +6710,7 @@ ln_vm_continue(ln_vm_t *vm)
 
 				if (full != NULL && full[0] != '\0') {
 					if (inst->flags & LN_INSTR_F_ANNOT)
-						ln_fast_set_string_static(vm->result, full,
+						ln_fast_set_string_static(vm->result, vm_field_floor(vm), full,
 									  nlen, val, vlen);
 					else
 						ln_fast_add_string_static(vm->result, full,
@@ -5100,141 +6807,14 @@ ln_vm_continue(ln_vm_t *vm)
 	}
 
 	CASE(cef_hdr) {
-		/*
-		 * Parse CEF header: CEF:0|vendor|product|version|sigID|name|severity|ext
-		 * 6 pipe-delimited fields with escape handling, then key=value extensions.
-		 */
-		const ln_instr_t *inst = INST();
-		const char *name;
-		const char *p;
-		int hdr_idx;
-
-		static const char *cef_hdr_names[6] = {
-			"DeviceVendor", "DeviceProduct", "DeviceVersion",
-			"SignatureID", "Name", "Severity"
-		};
-
 		vm->ip = ip;
 		vm->pc = pc;
-
-		/* Must start with "CEF:0|" */
-		if (UNLIKELY(REMAINING() < 6 || memcmp(ip, "CEF:0|", 6) != 0)) {
+		if (UNLIKELY(vm_op_cef_hdr(vm, INST()) < 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
-
-		name = inst->data.str;
-		p = ip + 6;
-
-		if (name[0]) {
-			vm_push_field_ctx(vm, name, false);
-		}
-
-		/* Parse 6 pipe-delimited header fields */
-		for (hdr_idx = 0; hdr_idx < 6; hdr_idx++) {
-			const char *field_start = p;
-			const char *field_val;
-			size_t field_len;
-
-			while (p < input_end) {
-				if (*p == '\\' && p + 1 < input_end) {
-					p += 2;
-					continue;
-				}
-				if (*p == '|') break;
-				p++;
-			}
-
-			field_len = (size_t)(p - field_start);
-			if (cef_unescape(vm, field_start, field_len, 0,
-							 &field_val, &field_len) != 0) {
-				if (name[0]) vm_pop_field_ctx(vm);
-				WRITEBACK();
-				BACKTRACK();
-			}
-			vm_add_string_field(vm, cef_hdr_names[hdr_idx],
-								field_val, field_len);
-
-			if (hdr_idx < 5) {
-				if (UNLIKELY(p >= input_end || *p != '|')) {
-					if (name[0]) vm_pop_field_ctx(vm);
-					WRITEBACK();
-					BACKTRACK();
-				}
-				p++;
-			} else {
-				if (p < input_end && *p == '|') p++;
-			}
-		}
-
-		/* Parse extensions: key=value pairs */
-		if (p < input_end) {
-			/* Extensions nest under the field, so compose "<field>.Extensions"
-			 * (the context stack tracks only the top level). */
-			const char *ext_ctx = "Extensions";
-			int n_ext = 0;
-
-			/* Push the plain segment: the context stack composes the
-			 * full path itself. */
-			vm_push_field_ctx(vm, ext_ctx, false);
-
-			while (p < input_end) {
-				const char *key_start;
-				size_t eq_off;
-				size_t key_len;
-				const char *val_start;
-				size_t val_len;
-				const char *key_eq;
-				const char *val_span;
-				char *arena_key;
-
-				while (p < input_end && *p == ' ') p++;
-				if (p >= input_end) break;
-
-				key_start = p;
-				key_eq = cef_find_unescaped(p, p, input_end, '=');
-				if (key_eq == NULL) break;
-				eq_off = (size_t)(key_eq - p);
-
-				key_len = eq_off;
-				if (key_len == 0) break;
-				if (!cef_name_ok(key_start, key_len)) {
-					vm_pop_field_ctx(vm);
-					if (name[0]) vm_pop_field_ctx(vm);
-					WRITEBACK();
-					BACKTRACK();
-				}
-
-				p += key_len + 1;
-
-				val_start = p;
-				cef_take_extension_value(val_start, input_end, &val_len, &p);
-
-				arena_key = ln_arena_strndup(vm->arena,
-							key_start, key_len);
-				if (!arena_key) break;
-				if (cef_unescape(vm, val_start, val_len, 1,
-								 &val_span, &val_len) != 0) {
-					vm_pop_field_ctx(vm);
-					if (name[0]) vm_pop_field_ctx(vm);
-					WRITEBACK();
-					BACKTRACK();
-				}
-				vm_set_string_field(vm, arena_key,
-									val_span, val_len);
-				n_ext++;
-			}
-
-			vm_pop_field_ctx(vm);
-			(void)n_ext;
-		}
-
-		if (name[0]) {
-			vm_pop_field_ctx(vm);
-		}
-
-		ip = p;
-		pc++;
+		ip = vm->ip;
+		pc = vm->pc;
 		DISPATCH();
 	}
 
@@ -5292,7 +6872,7 @@ ln_vm_continue(ln_vm_t *vm)
 
 		/* SIMD-flatten the CEE JSON body into dotted flat keys. */
 		vm->ip = ip;
-		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len) != 0)) {
+		if (UNLIKELY(vm_json_flatten(vm, fname, p, rem, &json_len, NULL, 0) != 0)) {
 			WRITEBACK();
 			BACKTRACK();
 		}
@@ -5332,6 +6912,18 @@ ln_vm_continue(ln_vm_t *vm)
 	 *=================================================================*/
 
 	CASE(nop) {
+		pc++;
+		DISPATCH();
+	}
+
+	CASE(bind) {
+		vm_bind(vm, INST());
+		pc++;
+		DISPATCH();
+	}
+
+	CASE(keep_last) {
+		vm_keep_last(vm, INST());
 		pc++;
 		DISPATCH();
 	}
