@@ -20,6 +20,16 @@ m4_ifdef([AX_IS_RELEASE], [
 	AX_IS_RELEASE([git-directory])
 	m4_ifdef([AX_COMPILER_FLAGS], [
 		AX_COMPILER_FLAGS([], [], [], [], [-Wno-inline])
+		# clang's -Wjump-misses-init applies the C++ rule: it flags every
+		# goto past an initialized declaration, even when the variable is
+		# dead at the label. gcc flags only the jumps that reach a use and
+		# keeps the check. A clang without the warning never got it from
+		# AX_COMPILER_FLAGS and would reject the -Wno- form.
+		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#ifndef __clang__
+#error not clang
+#endif
+		]])], [AX_APPEND_COMPILE_FLAGS([-Wno-jump-misses-init], [WARN_CFLAGS], [-Werror])])
 	], [
 		if test "$GCC" = "yes"
 		then CFLAGS="$CFLAGS -W -Wall -Wformat-security -Wshadow -Wcast-align -Wpointer-arith -Wmissing-format-attribute -g"
