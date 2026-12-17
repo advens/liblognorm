@@ -266,7 +266,8 @@ random_cases(unsigned iterations)
 		struct json_object *root = build_json(&r);
 		for (unsigned p = 0; p < 16; p++) {
 			if (p < nf && RND() % 2) {
-				snprintf(probe, sizeof(probe), "%s", names[p]);
+				_Static_assert(sizeof(probe) == sizeof(names[0]), "probe holds a name");
+				memcpy(probe, names[p], sizeof(probe));
 			} else {
 				const unsigned depth = 1 + RND() % 3;
 				probe[0] = '\0';
