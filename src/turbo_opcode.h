@@ -79,13 +79,9 @@ typedef enum {
 							  *   space there, so the VM fails on an empty
 							  *   run.  It is NOT a 0+ skip, whatever the
 							  *   name suggests. */
-	OP_SKIP_SPACE1  = 0x41,  /**< Skip whitespace, 1+, and never store it.
-							  *   That is the one difference from
-							  *   OP_SKIP_SPACE, which honours
-							  *   LN_INSTR_F_STORE and keeps the matched run
-							  *   as a field value.  The compiler does not
-							  *   emit this opcode; the dispatch table and
-							  *   disassembler still carry it. */
+	OP_SKIP_SPACE0  = 0x41,  /**< Skip whitespace, 0+, and never store it.
+							  *   rest{"trim":"leading"} compiles to this
+							  *   opcode followed by OP_FIELD_REST. */
 	OP_SKIP_N       = 0x42,  /**< Skip N bytes */
 	OP_SKIP_TO      = 0x43,  /**< Skip to char (not including) */
 	OP_SKIP_PAST    = 0x44,  /**< Skip past char (including) */

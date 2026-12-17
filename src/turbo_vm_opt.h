@@ -100,7 +100,7 @@
 		LN_DISPATCH_SLOT(OP_FIELD_STRING, op_field_string), \
 		/* Skipping (0x40-0x45) */ \
 		LN_DISPATCH_SLOT(OP_SKIP_SPACE, op_skip_space), \
-		LN_DISPATCH_SLOT(OP_SKIP_SPACE1, op_skip_space1), \
+		LN_DISPATCH_SLOT(OP_SKIP_SPACE0, op_skip_space0), \
 		LN_DISPATCH_SLOT(OP_SKIP_N, op_skip_n), \
 		LN_DISPATCH_SLOT(OP_SKIP_TO, op_skip_to), \
 		LN_DISPATCH_SLOT(OP_SKIP_PAST, op_skip_past), \

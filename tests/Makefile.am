@@ -204,7 +204,8 @@ TESTS_SHELLSCRIPTS += \
 
 TESTS_SHELLSCRIPTS += \
 	parser_eof_hardening_v1.sh \
-	lognormalizer_line_input.sh
+	lognormalizer_line_input.sh \
+	field_rest_trim.sh
 
 
 #re-add to TESTS if needed: user_test

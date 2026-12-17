@@ -102,7 +102,7 @@ ln_opcode_name(ln_opcode_t op)
 	case OP_FIELD_NAME_VALUE: return "FIELD_NAME_VALUE";
 	case OP_FIELD_STRING:   return "FIELD_STRING";
 	case OP_SKIP_SPACE:     return "SKIP_SPACE";
-	case OP_SKIP_SPACE1:    return "SKIP_SPACE1";
+	case OP_SKIP_SPACE0:    return "SKIP_SPACE0";
 	case OP_SKIP_N:         return "SKIP_N";
 	case OP_SKIP_TO:        return "SKIP_TO";
 	case OP_SKIP_PAST:      return "SKIP_PAST";
@@ -5150,16 +5150,10 @@ vm_exec_instr(ln_vm_t *vm)
 		return 1;
 	}
 
-	case OP_SKIP_SPACE1: {
-		size_t skipped;
-		if (remaining == 0 || !isspace((unsigned char)vm->ip[0])) return -1;
-		skipped = 1;
-		while (skipped < remaining && isspace((unsigned char)vm->ip[skipped]))
-			skipped++;
-		vm->ip += skipped;
+	case OP_SKIP_SPACE0:
+		vm->ip += ln_simd_skip_space(vm->ip, remaining);
 		vm->pc++;
 		return 1;
-	}
 
 	case OP_SKIP_N: {
 		uint16_t n = inst->aux;
@@ -6598,18 +6592,8 @@ ln_vm_continue(ln_vm_t *vm)
 		DISPATCH();
 	}
 
-	CASE(skip_space1) {
-		size_t rem;
-		size_t skipped;
-		rem = REMAINING();
-		if (UNLIKELY(rem == 0 || !isspace((unsigned char)ip[0]))) {
-			WRITEBACK();
-			BACKTRACK();
-		}
-		skipped = 1;
-		while (skipped < rem && isspace((unsigned char)ip[skipped]))
-			skipped++;
-		ip += skipped;
+	CASE(skip_space0) {
+		ip += ln_simd_skip_space(ip, REMAINING());
 		pc++;
 		DISPATCH();
 	}
