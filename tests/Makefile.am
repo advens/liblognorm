@@ -40,13 +40,15 @@ unparsed_data_binary_LDFLAGS = -no-install
 
 literal_embedded_nul_SOURCES = literal_embedded_nul.c
 literal_embedded_nul_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
-literal_embedded_nul_LDADD = $(top_builddir)/src/.libs/liblognorm.a $(JSON_C_LIBS) $(LIBESTR_LIBS) $(LIBXML2_LIBS)
-literal_embedded_nul_LDFLAGS = -no-install
+literal_embedded_nul_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
+# -static links the uninstalled archive with the libraries it needs.
+literal_embedded_nul_LDFLAGS = -static
 
 cef_message_end_SOURCES = cef_message_end.c
 cef_message_end_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
-cef_message_end_LDADD = $(top_builddir)/src/.libs/liblognorm.a $(JSON_C_LIBS) $(LIBESTR_LIBS) $(LIBXML2_LIBS)
-cef_message_end_LDFLAGS = -no-install
+cef_message_end_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
+# -static links the uninstalled archive with the libraries it needs.
+cef_message_end_LDFLAGS = -static
 
 #user_test_SOURCES = user_test.c
 #user_test_CPPFLAGS = $(LIBLOGNORM_CFLAGS) $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS)
