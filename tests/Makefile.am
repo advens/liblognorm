@@ -203,7 +203,8 @@ TESTS_SHELLSCRIPTS += \
 	very_long_logline.sh
 
 TESTS_SHELLSCRIPTS += \
-	parser_eof_hardening_v1.sh
+	parser_eof_hardening_v1.sh \
+	lognormalizer_line_input.sh
 
 
 #re-add to TESTS if needed: user_test
