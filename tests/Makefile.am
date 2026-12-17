@@ -233,7 +233,8 @@ REGEXP_TESTS = \
 	field_regex_with_consume_group_and_return_group.sh \
 	field_regex_with_negation.sh \
 	field_tokenized_with_regex.sh \
-	field_regex_while_regex_support_is_disabled.sh
+	field_regex_while_regex_support_is_disabled.sh \
+	field_regex_disabled_with_other_options.sh
 
 EXTRA_DIST = exec.sh \
 	$(TESTS_SHELLSCRIPTS) \
