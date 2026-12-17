@@ -42,6 +42,12 @@
 	int ln_v2_parse##parser(npb_t *npb, size_t *offs, void *const, const char *parser_name, \
 			size_t *parsed, struct json_object **value)
 
+/* rest{"trim":"leading"} drops the whitespace (isspace) at the start of
+ * the value. TurboVM reads the same data when it compiles the field. */
+struct data_Rest {
+	int skip_leading_space;
+};
+
 #define PARSERDEF(parser) \
 	int ln_construct##parser(ln_ctx ctx, json_object *const json, void **pdata); \
 	int ln_v2_parse##parser(npb_t *npb, size_t *offs, void *const, const char *parser_name, \
@@ -63,7 +69,7 @@ PARSERDEF(CharTo);
 PARSERDEF(CharSeparated);
 PARSERDEF(Repeat);
 PARSERDEF(String);
-PARSERDEF_NO_DATA(Rest);
+PARSERDEF(Rest);
 PARSERDEF(OpQuotedString);
 PARSERDEF_NO_DATA(QuotedString);
 PARSERDEF_NO_DATA(ISODate);

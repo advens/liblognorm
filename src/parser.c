@@ -1894,22 +1894,79 @@ PARSER_Destruct(CharSeparated)
 
 
 /**
- * Just get everything till the end of string.
+ * Parse everything up to the end of the message.
+ * With trim "leading", the value starts after any whitespace at the
+ * start; the field still consumes the whole remainder.
  */
 PARSER_Parse(Rest)
+	const struct data_Rest *const data = (const struct data_Rest *) pdata;
+	size_t start = *offs;
+
 	assert(npb->str != NULL);
 	assert(offs != NULL);
 	assert(parsed != NULL);
 
-	/* silence the warning about unused variable */
-	(void)npb->str;
+	if(data != NULL && data->skip_leading_space) {
+		while(start < npb->strLen && isspace((unsigned char)npb->str[start]))
+			++start;
+	}
 	/* success, persist */
 	*parsed = npb->strLen - *offs;
 	if(value != NULL) {
-		*value = json_object_new_string_len(npb->str+(*offs), *parsed);
+		*value = json_object_new_string_len(npb->str + start,
+			(int)(npb->strLen - start));
 	}
 	r = 0;
 	return r;
+}
+
+PARSER_Construct(Rest)
+{
+	int r = 0;
+	struct data_Rest *data = NULL;
+
+	if(json == NULL)
+		goto done;
+
+	struct json_object_iterator it = json_object_iter_begin(json);
+	struct json_object_iterator itEnd = json_object_iter_end(json);
+	while (!json_object_iter_equal(&it, &itEnd)) {
+		const char *key = json_object_iter_peek_name(&it);
+		struct json_object *const val = json_object_iter_peek_value(&it);
+		if(!strcmp(key, "trim")) {
+			const char *const mode = json_object_get_string(val);
+			if(mode != NULL && !strcmp(mode, "leading")) {
+				if(data == NULL) {
+					data = calloc(1, sizeof(struct data_Rest));
+					if(data == NULL) {
+						r = LN_NOMEM;
+						goto done;
+					}
+				}
+				data->skip_leading_space = 1;
+			} else if(mode == NULL || strcmp(mode, "none")) {
+				ln_errprintf(ctx, 0, "invalid value for rest:trim: %s",
+					mode == NULL ? "(null)" : mode);
+				r = LN_BADCONFIG;
+				goto done;
+			}
+		} else if(strcmp(key, "name") != 0) {
+			ln_errprintf(ctx, 0, "invalid param for rest: %s", key);
+		}
+		json_object_iter_next(&it);
+	}
+
+done:
+	if(r != 0) {
+		free(data);
+		data = NULL;
+	}
+	*pdata = data;
+	return r;
+}
+PARSER_Destruct(Rest)
+{
+	free(pdata);
 }
 
 struct data_OpQuotedString {

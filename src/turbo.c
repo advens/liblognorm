@@ -873,6 +873,7 @@ static int
 emit_parser_body(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 {
 	uint32_t pc;
+	uint32_t entry_pc = UINT32_MAX; /* first instruction when it is not pc */
 	/*
 	 * A NULL parser name is the "-" field: matched but not stored. Turbo needs
 	 * that spelled out in the instruction, because an empty inline name reads
@@ -1092,12 +1093,22 @@ emit_parser_body(compiler_t *comp, ln_parser_t *prs, uint32_t *out_pc)
 						  sizeof(instr.data.char_to.name), fname, strlen(fname)) != 0)
 			return -1;
 		pc = emit(comp, &instr);
+	} else if (op == OP_FIELD_REST && prs->parser_data != NULL
+		   && ((const struct data_Rest *)prs->parser_data)->skip_leading_space) {
+		/* rest{"trim":"leading"}: a 0+ whitespace skip, then the plain
+		 * rest field, so OP_FIELD_REST itself is unchanged. */
+		ln_instr_t skip = {0};
+
+		skip.op = OP_SKIP_SPACE0;
+		if ((entry_pc = emit(comp, &skip)) == UINT32_MAX)
+			return -1;
+		pc = emit_field(comp, op, fname, ' ');
 	} else {
 		pc = emit_field(comp, op, fname, ' ');
 	}
 
 	if (pc == UINT32_MAX) return -1;
-	*out_pc = pc;
+	*out_pc = (entry_pc != UINT32_MAX) ? entry_pc : pc;
 
 	/* %.:json%, %.:xml%, %:cef% or %:name-value-list% with a rewrite=
 	 * table. aux 0 keeps every key. */

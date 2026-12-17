@@ -768,6 +768,22 @@ the lowest priority among his parser definitions. Note that the
 parser-specific priority is also lowest, so by default it will only
 match if nothing else matches.
 
+Parameters
+..........
+
+trim
+~~~~
+
+``leading`` drops the whitespace at the start of the value. The field
+still consumes the rest of the line. ``none``, the default, keeps the
+value as it is.
+
+::
+
+    rule=:cmd=%command:rest{"trim":"leading"}%
+
+applied to "cmd=  zfs list" gives "zfs list".
+
 quoted-string
 #############   
 
