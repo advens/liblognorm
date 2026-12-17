@@ -24,28 +24,28 @@ TESTS_TURBO_SHELLS = \
 # re-enable if we really need the c program check check_PROGRAMS = json_eq user_test
 json_eq_self_sources = json_eq.c
 json_eq_SOURCES = $(json_eq_self_sources)
-json_eq_CPPFLAGS =  $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+json_eq_CPPFLAGS =  $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 json_eq_LDADD = $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 json_eq_LDFLAGS = -no-install
 
 err_callback_cookie_SOURCES = err_callback_cookie.c
-err_callback_cookie_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+err_callback_cookie_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 err_callback_cookie_LDADD = $(LIBLOGNORM_LIBS)
 err_callback_cookie_LDFLAGS = -no-install
 
 unparsed_data_binary_SOURCES = unparsed_data_binary.c
-unparsed_data_binary_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+unparsed_data_binary_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 unparsed_data_binary_LDADD = $(LIBLOGNORM_LIBS) $(JSON_C_LIBS)
 unparsed_data_binary_LDFLAGS = -no-install
 
 literal_embedded_nul_SOURCES = literal_embedded_nul.c
-literal_embedded_nul_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+literal_embedded_nul_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 literal_embedded_nul_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
 # -static links the uninstalled archive with the libraries it needs.
 literal_embedded_nul_LDFLAGS = -static
 
 cef_message_end_SOURCES = cef_message_end.c
-cef_message_end_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+cef_message_end_CPPFLAGS = $(JSON_C_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 cef_message_end_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
 # -static links the uninstalled archive with the libraries it needs.
 cef_message_end_LDFLAGS = -static
@@ -216,13 +216,13 @@ TESTS = \
         rewrite_test rewrite_fuzz
 
 rewrite_test_SOURCES = rewrite_test.c
-rewrite_test_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+rewrite_test_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 rewrite_test_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
 # -static links the uninstalled archive. -no-install still loads a system liblognorm.so.5.
 rewrite_test_LDFLAGS = -static
 
 rewrite_fuzz_SOURCES = rewrite_fuzz.c
-rewrite_fuzz_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+rewrite_fuzz_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 rewrite_fuzz_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS)
 rewrite_fuzz_LDFLAGS = -static
 
@@ -268,87 +268,87 @@ TESTS += $(TESTS_TURBO_SHELLS)
 check_PROGRAMS += turbo_test_arena turbo_test_result turbo_test_simd turbo_test_vm turbo_test_json turbo_test_compile turbo_test_date turbo_test_dupfield turbo_test_cef turbo_test_annot turbo_test_maxval turbo_test_time turbo_test_charset turbo_test_word turbo_test_leadws turbo_test_checkpoint turbo_test_find
 
 turbo_test_arena_SOURCES = turbo_test_arena.c
-turbo_test_arena_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS)
+turbo_test_arena_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS)
 turbo_test_arena_LDADD = ../src/liblognorm.la
 turbo_test_arena_LDFLAGS = -no-install
 
 turbo_test_find_SOURCES = turbo_test_find.c
-turbo_test_find_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS) $(JSON_C_CFLAGS)
+turbo_test_find_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS) $(JSON_C_CFLAGS)
 turbo_test_find_LDADD = ../src/liblognorm.la $(JSON_C_LIBS)
 turbo_test_find_LDFLAGS = -no-install
 
 turbo_test_result_SOURCES = turbo_test_result.c
-turbo_test_result_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS)
+turbo_test_result_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS)
 turbo_test_result_LDADD = ../src/liblognorm.la
 turbo_test_result_LDFLAGS = -no-install
 
 turbo_test_simd_SOURCES = turbo_test_simd.c
-turbo_test_simd_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS) $(TURBO_CFLAGS)
+turbo_test_simd_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS) $(TURBO_CFLAGS)
 turbo_test_simd_LDADD = ../src/liblognorm.la
 turbo_test_simd_LDFLAGS = -no-install
 
 turbo_test_date_SOURCES = turbo_test_date.c
-turbo_test_date_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_date_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_date_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_date_LDFLAGS = -no-install
 
 turbo_test_dupfield_SOURCES = turbo_test_dupfield.c
-turbo_test_dupfield_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_dupfield_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_dupfield_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_dupfield_LDFLAGS = -no-install
 
 turbo_test_cef_SOURCES = turbo_test_cef.c
-turbo_test_cef_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_cef_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_cef_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_cef_LDFLAGS = -no-install
 
 turbo_test_checkpoint_SOURCES = turbo_test_checkpoint.c
-turbo_test_checkpoint_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_checkpoint_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_checkpoint_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_checkpoint_LDFLAGS = -no-install
 
 turbo_test_annot_SOURCES = turbo_test_annot.c
-turbo_test_annot_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_annot_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_annot_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_annot_LDFLAGS = -no-install
 
 turbo_test_maxval_SOURCES = turbo_test_maxval.c
-turbo_test_maxval_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_maxval_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_maxval_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_maxval_LDFLAGS = -no-install
 
 turbo_test_time_SOURCES = turbo_test_time.c
-turbo_test_time_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_time_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_time_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_time_LDFLAGS = -no-install
 
 turbo_test_charset_SOURCES = turbo_test_charset.c
-turbo_test_charset_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_charset_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_charset_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_charset_LDFLAGS = -no-install
 
 turbo_test_word_SOURCES = turbo_test_word.c
-turbo_test_word_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_word_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_word_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_word_LDFLAGS = -no-install
 
 turbo_test_leadws_SOURCES = turbo_test_leadws.c
-turbo_test_leadws_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_srcdir)/src
+turbo_test_leadws_CPPFLAGS = $(JSON_C_CFLAGS) $(LIBESTR_CFLAGS) $(WARN_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src
 turbo_test_leadws_LDADD = ../src/liblognorm.la $(JSON_C_LIBS) $(LIBESTR_LIBS) -lm
 turbo_test_leadws_LDFLAGS = -no-install
 
 turbo_test_vm_SOURCES = turbo_test_vm.c
-turbo_test_vm_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS)
+turbo_test_vm_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS)
 turbo_test_vm_LDADD = ../src/liblognorm.la
 turbo_test_vm_LDFLAGS = -no-install
 
 turbo_test_compile_SOURCES = turbo_test_compile.c
-turbo_test_compile_CPPFLAGS = $(JSON_C_CFLAGS) -I$(top_srcdir)/src $(WARN_CFLAGS)
+turbo_test_compile_CPPFLAGS = $(JSON_C_CFLAGS) -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS)
 turbo_test_compile_LDADD = ../src/liblognorm.la $(JSON_C_LIBS)
 turbo_test_compile_LDFLAGS = -no-install
 
 turbo_test_json_SOURCES = turbo_test_json.c
-turbo_test_json_CPPFLAGS = -I$(top_srcdir)/src $(WARN_CFLAGS)
+turbo_test_json_CPPFLAGS = -I$(top_builddir)/src -I$(top_srcdir)/src $(WARN_CFLAGS)
 turbo_test_json_LDADD = ../src/liblognorm.la -lm
 turbo_test_json_LDFLAGS = -no-install
 
