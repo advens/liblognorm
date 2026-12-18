@@ -761,6 +761,7 @@ PARSER_Construct(RFC5424Date)
 	int r = 0;
 	struct data_RFC5424Date *data =
 		(struct data_RFC5424Date*) calloc(1, sizeof(struct data_RFC5424Date));
+	CHKN(data);
 	data->fmt_mode = FMT_AS_STRING;
 
 	if(json == NULL)
@@ -1049,6 +1050,7 @@ PARSER_Construct(RFC3164Date)
 {
 	int r = 0;
 	struct data_RFC3164Date *data = (struct data_RFC3164Date*) calloc(1, sizeof(struct data_RFC3164Date));
+	CHKN(data);
 	data->fmt_mode = FMT_AS_STRING;
 
 	if(json == NULL)
@@ -1150,6 +1152,7 @@ PARSER_Construct(Number)
 {
 	int r = 0;
 	struct data_Number *data = (struct data_Number*) calloc(1, sizeof(struct data_Number));
+	CHKN(data);
 	data->fmt_mode = FMT_AS_STRING;
 
 	if(json == NULL)
@@ -1251,6 +1254,7 @@ PARSER_Parse(Float)
 			*value = json_object_new_string_len(npb->str+(*offs), *parsed);
 		} else {
 			char *serialized = strndup(npb->str+(*offs), *parsed);
+			CHKN(serialized);
 			*value = json_object_new_double_s(val, serialized);
 			free(serialized);
 		}
@@ -1263,6 +1267,7 @@ PARSER_Construct(Float)
 {
 	int r = 0;
 	struct data_Float *data = (struct data_Float*) calloc(1, sizeof(struct data_Float));
+	CHKN(data);
 	data->fmt_mode = FMT_AS_STRING;
 
 	if(json == NULL)
@@ -1360,6 +1365,7 @@ PARSER_Construct(HexNumber)
 {
 	int r = 0;
 	struct data_HexNumber *data = (struct data_HexNumber*) calloc(1, sizeof(struct data_HexNumber));
+	CHKN(data);
 	data->fmt_mode = FMT_AS_STRING;
 
 	if(json == NULL)
@@ -1590,12 +1596,14 @@ PARSER_Construct(StringTo)
 	struct data_StringTo *data = (struct data_StringTo*) calloc(1, sizeof(struct data_StringTo));
 	struct json_object *ed;
 
+	CHKN(data);
+
 	if(json_object_object_get_ex(json, "extradata", &ed) == 0) {
 		ln_errprintf(ctx, 0, "string-to type needs 'extradata' parameter");
 		r = LN_BADCONFIG ;
 		goto done;
 	}
-	data->toFind = strdup(json_object_get_string(ed));
+	CHKN(data->toFind = strdup(json_object_get_string(ed)));
 	data->len = strlen(data->toFind);
 
 	*pdata = data;
@@ -1700,12 +1708,14 @@ PARSER_Construct(CharTo)
 	struct data_CharTo *data = (struct data_CharTo*) calloc(1, sizeof(struct data_CharTo));
 	struct json_object *ed;
 
+	CHKN(data);
+
 	if(json_object_object_get_ex(json, "extradata", &ed) == 0) {
 		ln_errprintf(ctx, 0, "char-to type needs 'extradata' parameter");
 		r = LN_BADCONFIG ;
 		goto done;
 	}
-	data->term_chars = strdup(json_object_get_string(ed));
+	CHKN(data->term_chars = strdup(json_object_get_string(ed)));
 	data->n_term_chars = strlen(data->term_chars);
 	*pdata = data;
 done:
@@ -1784,18 +1794,22 @@ PARSER_Construct(Literal)
 	struct data_Literal *data = (struct data_Literal*) calloc(1, sizeof(struct data_Literal));
 	struct json_object *text;
 
+	CHKN(data);
+
 	if(json_object_object_get_ex(json, "text", &text) == 0) {
 		ln_errprintf(ctx, 0, "literal type needs 'text' parameter");
 		r = LN_BADCONFIG ;
 		goto done;
 	}
-	data->lit = strdup(json_object_get_string(text));
-	data->json_conf = strdup(json_object_to_json_string(json));
+	CHKN(data->lit = strdup(json_object_get_string(text)));
+	CHKN(data->json_conf = strdup(json_object_to_json_string(json)));
 
 	*pdata = data;
 done:
-	if(r != 0)
+	if(r != 0 && data != NULL) {
+		free((void*)data->lit);
 		free(data);
+	}
 	return r;
 }
 PARSER_Destruct(Literal)
@@ -1871,13 +1885,15 @@ PARSER_Construct(CharSeparated)
 	struct data_CharSeparated *data = (struct data_CharSeparated*) calloc(1, sizeof(struct data_CharSeparated));
 	struct json_object *ed;
 
+	CHKN(data);
+
 	if(json_object_object_get_ex(json, "extradata", &ed) == 0) {
 		ln_errprintf(ctx, 0, "char-separated type needs 'extradata' parameter");
 		r = LN_BADCONFIG ;
 		goto done;
 	}
 
-	data->term_chars = strdup(json_object_get_string(ed));
+	CHKN(data->term_chars = strdup(json_object_get_string(ed)));
 	data->n_term_chars = strlen(data->term_chars);
 	*pdata = data;
 done:
@@ -3102,7 +3118,7 @@ PARSER_Construct(JSON)
 		/* No JSON parameter */
 		goto done;
 	}
-	data = (struct data_JSON*) calloc(1, sizeof(struct data_JSON));
+	CHKN(data = (struct data_JSON*) calloc(1, sizeof(struct data_JSON)));
 	flag = json_object_get_string(ed);
 	if (strcasecmp(flag, "skipempty") == 0) {
 		data->skipempty = 1;
@@ -3465,6 +3481,8 @@ PARSER_Construct(NameValue)
 	struct data_NameValue *data = (struct data_NameValue*) calloc(1, sizeof(struct data_NameValue));
 	struct json_object *obj;
 	const char *str;
+
+	CHKN(data);
 
 	if(json_object_object_get_ex(json, "extradata", &obj) != 0) {
 		LN_DBGPRINTF(ctx, "found 'extradata' in fields, assigning to 'separator'");
@@ -4102,6 +4120,7 @@ PARSER_Construct(CheckpointLEA)
 	int r = 0;
 	struct data_CheckpointLEA *data = (struct data_CheckpointLEA*) calloc(1, sizeof(struct data_CheckpointLEA));
 
+	CHKN(data);
 	if(json == NULL)
 		goto done;
 
@@ -4282,6 +4301,8 @@ PARSER_Construct(Repeat)
 	struct data_Repeat *data = (struct data_Repeat*) calloc(1, sizeof(struct data_Repeat));
 	struct ln_pdag *endnode; /* we need this fo ln_pdagAddParser, which updates its param! */
 
+	if(data == NULL)
+		return LN_NOMEM;
 	if(json == NULL)
 		goto done;
 
@@ -4584,6 +4605,7 @@ PARSER_Construct(String)
 {
 	int r = 0;
 	struct data_String *const data = (struct data_String*) calloc(1, sizeof(struct data_String));
+	CHKN(data);
 	data->quoteMode = ST_QUOTE_AUTO;
 	data->flags.strip_quotes = 1;
 	data->flags.esc_md = ST_ESC_BOTH;
