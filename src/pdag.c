@@ -174,10 +174,17 @@ ln_pdagFindType(ln_ctx ctx, const char *const __restrict__ name, const int bAdd)
 		goto done;
 	}
 	ctx->type_pdags = newarr;
+	char *const tname = strdup(name);
+	struct ln_pdag *const tdag = (tname == NULL) ? NULL : ln_newPDAG(ctx);
+	if(tdag == NULL) {
+		LN_DBGPRINTF(ctx, "ln_pdagFindTypeAG: alloc type entry failed");
+		free(tname);
+		goto done;
+	}
 	/* td now is index of new member and nTypes is index+1 (count) */
 	td = ctx->nTypes++;
-	ctx->type_pdags[td].name = strdup(name);
-	ctx->type_pdags[td].pdag = ln_newPDAG(ctx);
+	ctx->type_pdags[td].name = tname;
+	ctx->type_pdags[td].pdag = tdag;
 done:
 	return td;
 }
@@ -287,6 +294,10 @@ ln_newParser(ln_ctx ctx,
 		name = NULL;
 	} else {
 		name = strdup(json_object_get_string(json));
+		if(name == NULL) {
+			LN_DBGPRINTF(ctx, "lnNewParser: alloc name failed");
+			goto done;
+		}
 	}
 
 	json_object_object_get_ex(prscnf, "priority", &json);
@@ -324,6 +335,13 @@ ln_newParser(ln_ctx ctx,
 	node->prsid = prsid;
 	node->xf = xf;
 	node->conf = strdup(textconf);
+	if(node->conf == NULL) {
+		LN_DBGPRINTF(ctx, "lnNewParser: alloc conf failed");
+		pdagDeletePrs(ctx, node);
+		free(node);
+		node = NULL;
+		goto done;
+	}
 	if(prsid == PRS_CUSTOM_TYPE) {
 		node->custType = custType;
 	} else {
@@ -934,7 +952,13 @@ static void
 ln_pdagStats(ln_ctx ctx, struct ln_pdag *const dag, FILE *const fp, const int extendedStats)
 {
 	struct pdag_stats *const stats = calloc(1, sizeof(struct pdag_stats));
+	if(stats == NULL)
+		return;
 	stats->prs_cnt = calloc(NPARSERS, sizeof(int));
+	if(stats->prs_cnt == NULL) {
+		free(stats);
+		return;
+	}
 	//ln_pdagClearVisited(ctx);
 	const int longest_path = ln_pdagStatsRec(ctx, dag, stats);
 

@@ -1488,6 +1488,10 @@ ln_turbo_ctx_init(void)
 	/* Pre-allocate JSON buffer (8KB initial) */
 	turbo->json_buf_cap = 8192;
 	turbo->json_buf = malloc(turbo->json_buf_cap);
+	if (turbo->json_buf == NULL) {
+		ln_turbo_ctx_free(turbo);
+		return NULL;
+	}
 
 	turbo->enabled = 1;
 

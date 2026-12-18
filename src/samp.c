@@ -843,9 +843,11 @@ processInclude(ln_ctx ctx, const char *buf, const size_t offs)
 	int r;
 	const char *const conf_file_save = ctx->conf_file;
 	char *const fname = strdup(buf+offs);
-	size_t lenfname = strlen(fname);
 	const unsigned conf_ln_nbr_save = ctx->conf_ln_nbr;
+	size_t lenfname;
 
+	CHKN(fname);
+	lenfname = strlen(fname);
 	/* trim string - not optimized but also no need to */
 	for(size_t i = lenfname - 1 ; i > 0 ; --i) {
 		if(isspace(fname[i])) {
