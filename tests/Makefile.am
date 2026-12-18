@@ -88,6 +88,7 @@ TESTS_SHELLSCRIPTS = \
 	literal.sh \
 	include.sh \
 	include_RULEBASES.sh \
+	include_empty_name.sh \
 	seq_simple.sh \
 	runaway_rule.sh \
 	runaway_rule_comment.sh \
