@@ -4383,7 +4383,7 @@ stringSetPermittedChar(struct data_String *const data, char c, int val)
 	const unsigned mask = ~(1 << shft);
 	perm_arr[i] = (perm_arr[i] & (0xff
 #endif
-	data->perm_chars[(unsigned)c] = val;
+	data->perm_chars[(unsigned char)c] = val;
 }
 static inline int
 stringIsPermittedChar(struct data_String *const data, char c)
