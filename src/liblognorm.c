@@ -263,7 +263,7 @@ ln_loadSamples(ln_ctx ctx, const char *file)
 	int r = 0;
 	const char *tofree;
 	CHECK_CTX;
-	ctx->conf_file = tofree = strdup(file);
+	CHKN(ctx->conf_file = tofree = strdup(file));
 	ctx->conf_ln_nbr = 0;
 	++ctx->include_level;
 	r = ln_sampLoad(ctx, file);
@@ -286,7 +286,7 @@ ln_loadSamplesFromString(ln_ctx ctx, const char *string)
 	int r = 0;
 	const char *tofree;
 	CHECK_CTX;
-	ctx->conf_file = tofree = strdup("--NO-FILE--");
+	CHKN(ctx->conf_file = tofree = strdup("--NO-FILE--"));
 	ctx->conf_ln_nbr = 0;
 	++ctx->include_level;
 	r = ln_sampLoadFromString(ctx, string);

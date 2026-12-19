@@ -88,6 +88,7 @@ TESTS_SHELLSCRIPTS = \
 	literal.sh \
 	include.sh \
 	include_RULEBASES.sh \
+	include_empty_name.sh \
 	seq_simple.sh \
 	runaway_rule.sh \
 	runaway_rule_comment.sh \
@@ -118,6 +119,7 @@ TESTS_SHELLSCRIPTS = \
 	field_op_quoted_string_escape.sh \
 	field_op_quoted_string_escape_invalid.sh \
 	field_string_perm_chars.sh \
+	field_string_perm_chars_high.sh \
 	field_string_lazy_matching.sh \
 	field_string_doc_sample_lazy.sh \
 	field_string_dashIsEmpty.sh \
